@@ -135,6 +135,56 @@ struct AppStoreNavigationTests {
         #expect(SessionNavigation(wire: "prev-attention") == .previousAttention)
         #expect(SessionNavigation(wire: "previous-attention") == .previousAttention)
         #expect(SessionNavigation(wire: "sideways") == nil)
+        #expect(SessionNavigation(wire: "3") == .position(3))
+        #expect(SessionNavigation(wire: "0") == nil)
+        #expect(SessionNavigation(wire: "-1") == nil)
+    }
+
+    @Test func navigatePositionSelectsThatPlaceAcrossWorkspaces() {
+        let (store, ids) = Self.makeNavTree()
+        store.selectSession(ids[0])
+        store.navigateSession(.position(3))
+        #expect(store.selectedSessionID == ids[2])
+        store.navigateSession(.position(1))
+        #expect(store.selectedSessionID == ids[0])
+        #expect(store.navigationError(.position(4)) == nil)
+    }
+
+    @Test func navigatePositionPastTheEndIsANoOpWithAnError() {
+        let (store, ids) = Self.makeNavTree()
+        store.selectSession(ids[1])
+        store.navigateSession(.position(5))
+        #expect(store.selectedSessionID == ids[1])
+        #expect(store.navigationError(.position(5)) == "no session at position 5: 4 navigable")
+        #expect(store.navigationError(.next) == nil)
+    }
+
+    @Test func navigatePositionCountsTheFilteredSet() {
+        let (store, ids) = Self.makeNavTree()
+        store.setFocusedWorkspace(store.workspace(forSession: ids[2])!.id)
+        store.selectSession(ids[2])
+        store.navigateSession(.position(2))
+        #expect(store.selectedSessionID == ids[3])
+        #expect(store.navigationError(.position(3)) != nil)
+    }
+
+    @Test func navigatePositionFollowsTheFlaggedOrder() {
+        let (store, ids) = Self.makeNavTree()
+        store.setFlag(true, forSession: ids[3])
+        store.setFlag(true, forSession: ids[1])
+        store.setSidebarMode(.flagged)
+        store.flaggedLayout = .flat
+        store.navigateSession(.position(2))
+        #expect(store.selectedSessionID == ids[1])
+        #expect(store.navigationError(.position(3)) != nil)
+    }
+
+    @Test func navigatePositionCountsACollapsedWorkspace() {
+        let (store, ids) = Self.makeNavTree()
+        store.setWorkspaceExpanded(store.workspace(forSession: ids[0])!.id, expanded: false)
+        store.selectSession(ids[3])
+        store.navigateSession(.position(2))
+        #expect(store.selectedSessionID == ids[1])
     }
 
     @Test func navigateAttentionStepsThroughAttentionSessionsOnly() {
@@ -484,19 +534,43 @@ struct AppStoreNavigationTests {
         #expect(store.selectedSessionID == sessions[0])
     }
 
-    // a lone visible workspace is a dead end only while it is ALREADY current — when the filter hid the
-    // current one, entering the sole survivor is the whole point of the step
-    @Test func navigateWorkspaceEntersTheSoleVisibleWorkspaceWhenCurrentIsHidden() throws {
-        let (store, workspaces, _) = Self.makeWorkspaceNavTree()
+    @Test func navigateWorkspaceEntersTheSoleFocusedWorkspaceWithNothingSelected() throws {
+        let (store, workspaces, sessions) = Self.makeWorkspaceNavTree()
         store.setFocusMembership(workspaces[0], member: true)
         store.setFocusEnabled(true)
         store.selectSession(nil)
         #expect(store.visibleWorkspaces.map(\.id) == [workspaces[0]])
-        #expect(store.currentWorkspaceID == workspaces[2], "the fallback sits outside the visible set")
+        #expect(store.currentWorkspaceID == workspaces[0], "with nothing selected the sole visible workspace is current")
 
         #expect(store.canStepWorkspaces, "the menu item must not go dead on a reachable workspace")
         #expect(try #require(store.navigateWorkspace(.next)).workspaceID == workspaces[0])
+        #expect(store.selectedSessionID == sessions[0], "the step lands on its first session")
         #expect(!store.canStepWorkspaces, "and once inside the sole workspace there is nowhere left to step")
+    }
+
+    @Test func navigateWorkspaceEntersASoleFocusedWorkspaceFilledInTheBackground() throws {
+        let (store, _, sessions) = Self.makeWorkspaceNavTree()
+        store.selectSession(sessions[2])
+        let empty = store.addWorkspace(name: "empty", revealNewWorkspace: false)
+        store.setFocusedWorkspace(empty.id)
+        #expect(store.selectedSessionID == sessions[2])
+        let filled = try #require(store.addSession(toWorkspace: empty.id, cwd: "/e", select: false))
+        #expect(store.currentWorkspaceID == empty.id)
+
+        #expect(store.canStepWorkspaces)
+        #expect(try #require(store.navigateWorkspace(.next)).workspaceID == empty.id)
+        #expect(store.selectedSessionID == filled.id)
+        #expect(!store.canStepWorkspaces)
+    }
+
+    @Test func navigateWorkspaceGoesNowhereInAnEmptySoleFocusedWorkspace() {
+        let (store, _, _) = Self.makeWorkspaceNavTree()
+        let empty = store.addWorkspace(name: "empty")
+        store.setFocusedWorkspace(empty.id)
+        store.selectSession(nil)
+        #expect(store.currentWorkspaceID == empty.id)
+        #expect(!store.canStepWorkspaces)
+        #expect(store.navigateWorkspace(.next) == nil)
     }
 
     @Test func navigateWorkspaceIsANoOpWithOneWorkspace() {

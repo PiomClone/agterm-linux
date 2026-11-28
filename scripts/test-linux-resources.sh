@@ -94,9 +94,8 @@ cp "$ROOT/scripts/setup-linux.sh" "$ROOT/scripts/verify-linux-architecture.sh" \
   "$ROOT/scripts/verify-linux-resources.sh" "$ROOT/scripts/verify-linux-vendor-cache.sh" \
   "$ROOT/scripts/verify-linux-zmx-cache.sh" \
   "$SETUP_ROOT/scripts/"
-mkdir -p "$SETUP_ROOT/scripts/zmx-patches/ghostty"
+mkdir -p "$SETUP_ROOT/scripts/zmx-patches"
 cp "$ROOT/scripts/zmx-patches/"*.patch "$SETUP_ROOT/scripts/zmx-patches/"
-cp "$ROOT/scripts/zmx-patches/ghostty/"*.patch "$SETUP_ROOT/scripts/zmx-patches/ghostty/"
 cp "$ROOT/linux/arch.sh" "$ROOT/linux/ghostty-resources.env" "$ROOT/linux/zmx.env" "$SETUP_ROOT/linux/"
 cp "$ROOT/linux/ghostty-build.sh" "$SETUP_ROOT/linux/"
 mkdir -p "$SETUP_ROOT/scripts/ghostty-patches" "$SETUP_ROOT/linux/patches"
@@ -111,14 +110,36 @@ chmod 0755 "$SETUP_ROOT/agterm-linux/vendor/zmx/zmx"
 printf 'test license\n' > "$SETUP_ROOT/agterm-linux/vendor/zmx/LICENSE"
 # shellcheck source=../linux/zmx.env
 source "$ROOT/linux/zmx.env"
-ZMX_PATCH_DIGEST="$(cat "$ROOT/scripts/zmx-patches"/*.patch "$ROOT/scripts/zmx-patches/ghostty"/*.patch | sha256sum | cut -c1-16)"
+# shellcheck source=../linux/arch.sh
+source "$ROOT/linux/arch.sh"
+ZMX_PATCH_DIGEST="$(cat "$ROOT/scripts/zmx-patches"/*.patch | sha256sum | cut -c1-16)"
+printf '%s %s %s\n' "$ZMX_REV" "$ZIG_TARGET" "$ZMX_PATCH_DIGEST" > "$SETUP_ROOT/agterm-linux/vendor/zmx/REVISION"
+AGTERM_TEST_UNAME=x86_64 PATH="$WORK:$PATH" \
+  "$SETUP_ROOT/scripts/verify-linux-zmx-cache.sh" "$SETUP_ROOT/agterm-linux/vendor/zmx" >/dev/null
+if AGTERM_TEST_UNAME=aarch64 PATH="$WORK:$PATH" \
+    "$SETUP_ROOT/scripts/verify-linux-zmx-cache.sh" "$SETUP_ROOT/agterm-linux/vendor/zmx" >/dev/null 2>&1; then
+  echo "zmx cache with the wrong target unexpectedly passed verification" >&2
+  exit 1
+fi
 printf '%s %s\n' "$ZMX_REV" "$ZMX_PATCH_DIGEST" > "$SETUP_ROOT/agterm-linux/vendor/zmx/REVISION"
+if AGTERM_TEST_UNAME=x86_64 PATH="$WORK:$PATH" \
+    "$SETUP_ROOT/scripts/verify-linux-zmx-cache.sh" "$SETUP_ROOT/agterm-linux/vendor/zmx" >/dev/null 2>&1; then
+  echo "zmx cache without a baseline target unexpectedly passed verification" >&2
+  exit 1
+fi
+printf '%s %s %s\n' "$ZMX_REV" "$ZIG_TARGET" "$ZMX_PATCH_DIGEST" > "$SETUP_ROOT/agterm-linux/vendor/zmx/REVISION"
 cat > "$WORK/git" <<'EOF'
 #!/usr/bin/env bash
 echo "agterm cache test reached the libghostty rebuild path" >&2
 exit 97
 EOF
 chmod 0755 "$WORK/git"
+cat > "$WORK/zig17" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == version ]] || exit 96
+printf '0.17.0\n'
+EOF
+chmod 0755 "$WORK/zig17"
 
 install -m755 "$WORK/libghostty-x86_64.so" \
   "$SETUP_ROOT/agterm-linux/vendor/ghostty/lib/libghostty.so"
@@ -127,7 +148,7 @@ AGTERM_TEST_UNAME=x86_64 PATH="$WORK:/usr/bin:/bin" "$SETUP_ROOT/scripts/setup-l
 install -m755 "$WORK/libghostty-aarch64.so" \
   "$SETUP_ROOT/agterm-linux/vendor/ghostty/lib/libghostty.so"
 setup_output=""
-if setup_output="$(AGTERM_TEST_UNAME=x86_64 PATH="$WORK:$PATH" \
+if setup_output="$(AGTERM_TEST_UNAME=x86_64 PATH="$WORK:$PATH" GHOSTTY_ZIG="$WORK/zig17" \
     "$SETUP_ROOT/scripts/setup-linux.sh" 2>&1)"; then
   echo "setup-linux.sh unexpectedly reused a stale aarch64 cache on x86_64" >&2
   exit 1

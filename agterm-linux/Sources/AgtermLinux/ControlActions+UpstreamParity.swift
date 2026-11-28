@@ -11,7 +11,9 @@ private enum LinuxOverlayReadSurface {
 @MainActor
 extension AppController {
     func appIdentity() -> ControlResponse {
-        ControlResponse(ok: true, result: ControlResult(app: LinuxAppMetadata.identity, installed: LinuxAppMetadata.installedIdentity()))
+        var result = ControlResult(app: LinuxAppMetadata.identity, installed: LinuxAppMetadata.installedIdentity())
+        result.macCatalog = gControlServer.originVersions
+        return ControlResponse(ok: true, result: result)
     }
 
     func captureRestoreCommands() -> ControlResponse {
@@ -58,29 +60,6 @@ extension AppController {
         }
     }
 
-    func setSessionInfo(_ target: String?, window: String?, info: SessionInfo?) -> ControlResponse {
-        switch resolveSessionResponse(target) {
-        case .failure(let response): return response
-        case .success(let id):
-            guard let session = store.session(withID: id) else { return err("no such session") }
-            _ = store.setInfo(info, forSession: id)
-            session.onInfoDiscarded?()
-            session.onInfoDiscarded = nil
-            if let info, info.hideAfter > 0 {
-                let seconds = min(info.hideAfter, HudSpec.maxHideAfter)
-                let cancel = MainTimer.schedule(after: seconds) { [weak self, weak session] in
-                    guard let self, let session, session.id == id else { return }
-                    _ = self.store.setInfo(nil, forSession: id)
-                    session.onInfoDiscarded = nil
-                    self.syncSidebar()
-                }
-                session.onInfoDiscarded = cancel
-            }
-            syncSidebar()
-            return ControlResponse(ok: true, result: ControlResult(id: id.uuidString))
-        }
-    }
-
     func setSidebarWidth(_ points: Double, window: String?) -> ControlResponse {
         store.setSidebarWidth(points)
         if let splitView { applySidebarWidth(splitView) }
@@ -88,7 +67,7 @@ extension AppController {
     }
 
     func setWorkspaceExpansion(_ target: String?, window: String?, expanded: Bool) -> ControlResponse {
-        switch resolveWorkspaceResponse(target) {
+        switch resolveNamedWorkspaceResponse(target) {
         case .failure(let response): return response
         case .success(let id):
             setWorkspaceExpanded(id, expanded: expanded)
@@ -226,18 +205,6 @@ extension AppController {
         var result = ControlResult(id: id.uuidString, pane: pane.rawValue)
         result.text = Self.restorePinNotice(update.pin, launchMode: gRestoreLaunchDecision.active)
         return ControlResponse(ok: true, result: result)
-    }
-
-    func clearRestoreCommands() -> ControlResponse {
-        for ctl in gWindows.values {
-            for session in ctl.store.workspaces.flatMap(\.sessions) {
-                session.foregroundCommand = nil
-                session.splitForegroundCommand = nil
-                session.clearPendingForegroundCommands()
-            }
-        }
-        gLibrary.saveAllOpen()
-        return ok()
     }
 
     /// Names the launch-latched mode, as upstream does, never the configured one.

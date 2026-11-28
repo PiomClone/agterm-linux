@@ -151,7 +151,8 @@ func loadLinuxKeymap(configDirectory: URL) -> (keymap: Keymap, diagnostics: [Key
             builtinSequences: sequences,
             builtinUnbound: parsed.builtinUnbound,
             builtinRepeating: parsed.builtinRepeating,
-            globalHotkey: parsed.globalHotkey
+            globalHotkey: parsed.globalHotkey,
+            openers: parsed.openers
         ),
         diagnostics
     )
@@ -187,7 +188,8 @@ func projectLinuxKeymap(
         path: path,
         actions: actions,
         commands: commands,
-        diagnostics: diagnostics.map { ControlKeymapDiagnostic(line: $0.line, message: $0.message) }
+        diagnostics: diagnostics.map { ControlKeymapDiagnostic(line: $0.line, message: $0.message) },
+        openers: ControlKeymap.project(keymap: keymap, diagnostics: [], path: path).openers
     )
 }
 
@@ -432,6 +434,10 @@ extension AppController {
         case .duplicateCompanion: newCompanionFromGUI(duplicate: true)
         case .toggleOverlay: _ = setSessionOverlayVisibility(nil, window: nil, pane: nil, mode: .toggle)
         case .attachRemote: showRemoteAttach()
+        case .openRemoteWindow: showRemoteWindow()
+        case .newRemoteSession: showNewRemoteSession()
+        case .detachedSessions: showDetachedRemoteSessions()
+        case .convertCompanion: convertActiveCompanion()
         case .editFlaggedSessions: showMembershipEditor(workspaces: false)
         case .editFocusedWorkspaces: showMembershipEditor(workspaces: true)
 
@@ -442,8 +448,9 @@ extension AppController {
         case .deleteWindow: confirmDeleteWindow(windowID)
         case .newWorkspace: newWorkspace()
         case .renameWorkspace: if let ws = store.currentWorkspaceID { beginRename(id: ws, isWorkspace: true) }
-        case .deleteWorkspace: if store.canRemoveWorkspace, let ws = store.currentWorkspaceID { store.removeWorkspace(ws); reconcile() }
+        case .deleteWorkspace: if store.canRemoveWorkspace, let ws = store.currentWorkspaceID { removeWorkspaceRespectingHost(ws); reconcile() }
         case .newSession: newSession()
+        case .newRootSession: newRootSession()
         case .openDirectory: openDirectory()
         case .renameSession: startRenameActive()
         case .duplicateSession: _ = duplicateSession(sessionID)

@@ -22,8 +22,8 @@ extension AppActions {
     var paletteContext: PaletteContext {
         let activeStore = store
         return PaletteContext(
-            canRemoveWorkspace: activeStore?.canRemoveWorkspace == true,
-            hasFlaggedSessions: activeStore?.flaggedSessions.isEmpty == false,
+            canRemoveWorkspace: activeStore?.canCloseWorkspace == true,
+            hasFlaggedSessions: (activeStore?.clearableFlagCount ?? 0) > 0,
             sidebarShowsWorkspaceTree: activeStore?.sidebarMode == .tree,
             sidebarShowsWorkspaceRows: activeStore?.rendersWorkspaceRows(flaggedLayout: GhosttyApp.shared.flaggedViewLayout) == true,
             sidebarShowsFlaggedOnly: activeStore?.sidebarMode == .flagged,
@@ -35,8 +35,10 @@ extension AppActions {
             canStepWindows: library.canStepWindows,
             activeSessionHasSplit: activeStore?.activeSession?.hasSplit == true,
             activeSplitAxis: activeStore?.activeSession?.splitAxis,
-            hasPendingClose: activeStore?.pendingCloseSummary != nil,
-            hasRecentClosed: !library.recentClosedItems.isEmpty,
+            hasPendingClose: activeStore?.pendingCloseSummary != nil || activeStore?.remoteActions?.undoIDs.isEmpty == false
+                || activeStore.flatMap(library.windowID(for:)).map { library.attachedUndos[$0] != nil } == true,
+            hasRecentClosed: !(serverRecentItems.map(\.isEmpty)
+                ?? (library.recentClosedItems.isEmpty && library.remoteRecentClosedItems.isEmpty)),
             hasActiveSession: activeStore?.activeSession != nil,
             attentionNavigationAcrossWindows: activeStore?.attentionNavigationAcrossWindows == true,
             hasSessions: activeStore?.workspaces.contains { !$0.sessions.isEmpty } == true,
@@ -46,7 +48,15 @@ extension AppActions {
             dashboardOpen: frontmostDashboard?.isOpen == true,
             pickerActive: pickActive(for: library.activeWindowID),
             activeSessionHasOverlay: activeStore?.activeSession?.hideableOverlaySlots(nil).isEmpty == false,
-            activeSessionIsPage: activeStore?.activeSession?.content == .page
+            activeSessionIsPage: activeStore?.activeSession?.content == .page,
+            activeSessionIsCompanion: activeStore?.activeSession?.parentID != nil,
+            activeSessionIsRemote: activeStore?.activeSession?.remoteHost != nil,
+            remoteWindow: activeStore?.catalogState != nil,
+            remoteConnected: activeStore?.catalogState == .connected,
+            remoteHasDetached: activeStore?.remoteActions?.mirror.detachedItems.isEmpty == false,
+            marksBlocked: activeStore?.marksBlocked == true,
+            activeWorkspaceIsRoot: activeStore?.isCurrentWorkspaceRoot == true,
+            hasRootWorkspace: activeStore?.rootWorkspace != nil
         )
     }
 
@@ -73,12 +83,14 @@ extension AppActions {
     private func dispatch(_ command: PaletteCommand) {
         switch command {
         case .newSession: newSession()
+        case .newRootSession: newRootSession()
         case .newWorkspace: newWorkspace()
         case .openDirectory: openDirectory()
         case .renameSession: renameActiveSession()
         case .duplicateSession: duplicateActiveSession()
         case .newCompanion: newCompanionOfActiveSession()
         case .duplicateCompanion: duplicateActiveSessionAsCompanion()
+        case .convertCompanion: convertActiveSessionToCompanion()
         case .renameWorkspace: renameActiveWorkspace()
         case .closeSession: closeActiveSession()
         case .reopenRecent: openLatestRecentClosed()
@@ -114,6 +126,9 @@ extension AppActions {
         case .resetFontSize: resetFontSize()
         case .selectTheme: openThemePalette()
         case .attachRemote: attachRemote()
+        case .newRemoteSession: newRemoteSession()
+        case .openRemoteWindow: openRemoteWindow()
+        case .detachedSessions: openDetachedSessions()
         case .editKeymap: editKeymap()
         case .reloadKeymap: reloadKeymap()
         case .editHooks: editHooks()
@@ -194,20 +209,36 @@ extension AppActions {
                 self?.openWindow(target)
             })
         }
-        // skip the session's OWN workspace, not `currentWorkspaceID` — a freshly created workspace is
-        // current while the selection still sits elsewhere, and it is a valid destination.
-        if let store, let sessionID = store.selectedSessionID,
-           let owner = store.workspace(forSession: sessionID)?.id {
-            for workspace in store.workspaces where workspace.id != owner {
-                let target = workspace.id
-                items.append(PaletteItem(id: "move-\(target)", title: "Move Session to \(workspace.name)") { [weak self] in
-                    self?.moveSession(sessionID, toWorkspace: target)
-                })
-            }
-        }
+        items.append(contentsOf: moveItems())
         items.append(contentsOf: tintItems())
         items.append(contentsOf: customCommandItems(badge: "custom"))
         return items
+    }
+
+    /// moveItems are "Move Session to <workspace>" for every workspace but the selected session's own. The
+    /// session is read when the row runs, since the selection can move under an open palette.
+    private func moveItems() -> [PaletteItem] {
+        // skip the session's OWN workspace, not `currentWorkspaceID`: a freshly created workspace is
+        // current while the selection still sits elsewhere, and it is a valid destination.
+        guard let store, let sessionID = store.selectedSessionID,
+              let owner = store.workspace(forSession: sessionID)?.id else { return [] }
+        return store.displayWorkspaces.filter { $0.id != owner }.map { workspace in
+            let target = workspace.id
+            let movable: (AppStore) -> UUID? = { store in
+                guard let id = store.selectedSessionID,
+                      let current = store.workspace(forSession: id)?.id, current != target,
+                      store.canMoveSessions([id], toWorkspace: target) else { return nil }
+                return id
+            }
+            return PaletteItem(id: "move-\(target)", title: "Move Session to \(workspace.label)",
+                               isEnabled: { [weak self, weak store] in
+                                   (self?.uiActionsEnabled ?? false) && store.flatMap(movable) != nil
+                               },
+                               run: { [weak self, weak store] in
+                                   guard let store, let id = movable(store) else { return }
+                                   self?.moveSession(id, toWorkspace: target)
+                               })
+        }
     }
 
     /// tintItems are "Tint Session: <color>" plus None for the active session, each keeping the session's
@@ -219,10 +250,11 @@ extension AppActions {
             PaletteItem(id: "tint-\(color?.rawValue ?? "none")",
                         title: "Tint Session: \(color?.rawValue.capitalized ?? "None")",
                         isEnabled: { [weak self, weak store] in
-                            (self?.uiActionsEnabled ?? false) && store?.selectedSessionID != nil
+                            (self?.uiActionsEnabled ?? false) && store?.selectedSessionID != nil && store?.marksBlocked != true
                         },
                         run: { [weak self, weak store] in
-                            guard self?.uiActionsEnabled == true, let store, let id = store.selectedSessionID else { return }
+                            guard let self, self.uiActionsEnabled, let store, let id = store.selectedSessionID else { return }
+                            if self.sendTint(forSessions: [id], in: store, { SidebarTint.recolor($0, to: color) }) { return }
                             store.setTintColor(color, forSessions: [id])
                         })
         }
@@ -278,13 +310,11 @@ extension AppActions {
         }
     }
 
-    /// Maps one session to a palette row — title `listLabel`, subtitle "`workspace` · `subtitleDetail`", run
-    /// selects it.
+    /// Maps one session to a palette row that selects it.
     private func paletteItem(for session: Session, in store: AppStore) -> PaletteItem {
         let id = session.id
-        let workspaceName = store.workspace(forSession: id)?.name ?? ""
-        let subtitle = "\(workspaceName) · \(session.subtitleDetail)"
-        return PaletteItem(id: id.uuidString, title: store.listLabel(for: session), subtitle: subtitle,
+        return PaletteItem(id: id.uuidString, title: store.listLabel(for: session),
+                           subtitle: store.listSubtitle(forSession: id, detail: session.subtitleDetail),
                            indicator: { [weak session] in session?.agentIndicator ?? AgentIndicator() },
                            run: { [weak self] in
             guard self?.uiActionsEnabled == true else { return }
@@ -353,17 +383,18 @@ extension AppActions {
     // capture the row target because unflagging can change the active session.
     func paletteFlaggedEditor() -> [PaletteItem] {
         guard let store else { return [] }
-        return store.workspaces.flatMap { workspace in
+        return store.displayWorkspaces.flatMap { workspace in
             workspace.sessions.map { session in
                 let id = session.id
-                return PaletteItem(id: id.uuidString, title: store.listLabel(for: session), subtitle: workspace.name,
+                return PaletteItem(id: id.uuidString, title: store.listLabel(for: session), subtitle: workspace.isRoot ? nil : workspace.name,
                                    indicator: { [weak session] in session?.agentIndicator ?? AgentIndicator() },
                                    isEnabled: { [weak self, weak store] in
-                                       self?.uiActionsEnabled == true && store?.session(withID: id) != nil
+                                       self?.uiActionsEnabled == true && store?.session(withID: id) != nil && store?.marksBlocked != true
                                    },
                                    mark: { [weak store] in .flag(store?.session(withID: id)?.flagged == true) },
-                                   run: { [weak store] in
+                                   run: { [weak self, weak store] in
                                        guard let store, let live = store.session(withID: id) else { return }
+                                       if self?.sendFlag(!live.flagged, forSessions: [id], in: store) == true { return }
                                        store.setFlag(!live.flagged, forSession: id)
                                    })
             }
@@ -372,10 +403,10 @@ extension AppActions {
 
     func paletteFocusEditor() -> [PaletteItem] {
         guard let store else { return [] }
-        return store.workspaces.map { workspace in
+        let rows = store.displayWorkspaces.map { workspace in
             let id = workspace.id
             let count = workspace.sessions.count
-            return PaletteItem(id: id.uuidString, title: workspace.name,
+            return PaletteItem(id: id.uuidString, title: workspace.label,
                                subtitle: count == 1 ? "1 session" : "\(count) sessions",
                                isEnabled: { [weak self, weak store] in
                                    self?.uiActionsEnabled == true && store?.workspaces.contains { $0.id == id } == true
@@ -386,6 +417,9 @@ extension AppActions {
                                    store.setFocusMembership(id, member: !store.focusedWorkspaceIDs.contains(id))
                                })
         }
+        // an owner predating top-level sessions has no root to focus
+        guard store.isRemoteWindow, store.rootWorkspace == nil else { return rows }
+        return [PaletteItem(id: "root-unavailable", title: ControlWorkspaceNode.rootLabel, isEnabled: { false }, run: {})] + rows
     }
 
     // MARK: - Theme picker

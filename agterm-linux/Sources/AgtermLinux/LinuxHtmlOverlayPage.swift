@@ -47,11 +47,14 @@ final class LinuxHtmlOverlayPage {
     private var theme: HtmlOverlayTheme
     private var appliedRevision: Int
     private var loadFailed = false
-    private var textLoad = 0
+    let imageSource = LinuxImagePageSource()
+    var imageLoadError: String?
+    private var sourceLoadRevision = 0
     private var pendingExternalURL: URL?
     private var pendingDialog: OpaquePointer?
     private var promptSilenced = false
-    private var onScreen = false
+    var onScreen = false
+    var textPage: LinuxTextPage?
     let manager: OpaquePointer
     private var inputController: OpaquePointer?
     private var strip: OpaquePointer?
@@ -97,7 +100,7 @@ final class LinuxHtmlOverlayPage {
             webkit_user_content_manager_add_script(manager, script)
             webkit_user_script_unref(script)
         }
-        if overlay.source.markdownPath != nil {
+        if overlay.source.kind == .markdown {
             MarkdownAssets.shared.script.withCString { source in
                 let script = "agterm-markdown".withCString { world in
                     webkit_user_script_new_for_world(source, WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
@@ -106,6 +109,9 @@ final class LinuxHtmlOverlayPage {
                 webkit_user_content_manager_add_script(manager, script)
                 webkit_user_script_unref(script)
             }
+        }
+        if overlay.source.kind == .text {
+            installTextRenderer()
         }
         installBridge()
         buildUI()
@@ -118,6 +124,8 @@ final class LinuxHtmlOverlayPage {
 
     func close() {
         closed = true
+        imageSource.clear()
+        textPage?.stop()
         agterm_disconnect_signals(RAW(manager), Unmanaged.passUnretained(self).toOpaque())
         let data = Unmanaged.passUnretained(self).toOpaque()
         let dialog = pendingDialog
@@ -138,6 +146,7 @@ final class LinuxHtmlOverlayPage {
 
     func setOnScreen(_ visible: Bool) {
         onScreen = visible
+        textPage?.apply()
         guard !visible, let dialog = pendingDialog else { return }
         pendingDialog = nil
         pendingExternalURL = nil
@@ -146,11 +155,12 @@ final class LinuxHtmlOverlayPage {
 
     func apply(_ newer: HtmlOverlay) {
         overlay = newer
+        textPage?.apply()
         refreshToolbar()
         guard newer.reloadRevision != appliedRevision else { return }
         controller?.replicaPages[id]?.channel?.cancelResources()
         appliedRevision = newer.reloadRevision
-        if newer.reloadTarget == .current, !loadFailed, webkit_web_view_get_uri(cast(webView)) != nil {
+        if newer.source.kind != .image, newer.reloadTarget == .current, !loadFailed, webkit_web_view_get_uri(cast(webView)) != nil {
             webkit_web_view_reload(cast(webView))
         } else {
             loadOriginal()
@@ -161,9 +171,9 @@ final class LinuxHtmlOverlayPage {
         guard theme != newer || webkit_web_view_get_uri(cast(webView)) == nil else { return }
         theme = newer
         webkit_user_content_manager_remove_all_style_sheets(manager)
-        let themed: Bool = switch overlay.source {
-        case .url, .image: false
-        case .file, .replica, .markdown: true
+        let themed: Bool = switch overlay.source.kind {
+        case .url, .image, .document, .unreadable: false
+        case .file, .markdown, .text: true
         }
         let look = themed ? "color-scheme: \(newer.dark ? "dark" : "light"); color: \(newer.foreground); " : ""
         let palette = newer.palette.enumerated().compactMap { index, color in
@@ -177,12 +187,14 @@ final class LinuxHtmlOverlayPage {
             webkit_user_content_manager_add_style_sheet(manager, sheet)
             webkit_user_style_sheet_unref(sheet)
         }
-        if themed {
+        if themed || overlay.source.kind == .image {
             let rgb = UInt32(newer.background.dropFirst(), radix: 16) ?? 0x282c34
             var color = GdkRGBA(red: Float((rgb >> 16) & 255) / 255, green: Float((rgb >> 8) & 255) / 255,
                                 blue: Float(rgb & 255) / 255, alpha: 1)
             webkit_web_view_set_background_color(cast(webView), &color)
-            if webkit_web_view_get_uri(cast(webView)) != nil { webkit_web_view_reload(cast(webView)) }
+            if themed, webkit_web_view_get_uri(cast(webView)) != nil {
+                if let textPage { textPage.load(fresh: false) } else { webkit_web_view_reload(cast(webView)) }
+            }
         }
     }
 
@@ -234,6 +246,9 @@ final class LinuxHtmlOverlayPage {
     }
 
     private var pageURL: URL {
+        if overlay.markdownLinks != nil, let current = webkit_web_view_get_uri(cast(webView)),
+           let url = URL(string: String(cString: current)), url.scheme == HtmlSource.replicaScheme { return URL(fileURLWithPath: url.path) }
+        if let path = overlay.source.imagePath ?? overlay.source.markdownPath ?? overlay.source.textPath ?? overlay.source.linuxDocumentPath { return URL(fileURLWithPath: path) }
         if let raw = webkit_web_view_get_uri(cast(webView)), let url = URL(string: String(cString: raw)),
            url.scheme == HtmlSource.replicaScheme { return URL(fileURLWithPath: url.path) }
         if case .file(let path, let grantRoot) = overlay.source {
@@ -250,20 +265,33 @@ final class LinuxHtmlOverlayPage {
     }
 
     private var browserURL: URL {
-        switch overlay.source {
-        case .file(let path, _), .image(let path), .markdown(let path):
-            if overlay.current == nil { return URL(fileURLWithPath: path) }
-        case .replica, .url:
-            break
-        }
+        if case .file(let path, _) = overlay.source, overlay.current == nil { return URL(fileURLWithPath: path) }
         return pageURL
     }
 
     private func loadOriginal() {
-        loadFailed = false
+        sourceLoadRevision += 1
+        imageSource.clear()
+        loadFailed = imageLoadError != nil
         store?.setHtmlLoadState(id, state: .loading, error: nil)
+        if let links = overlay.markdownLinks {
+            var uri = URLComponents()
+            uri.scheme = HtmlSource.replicaScheme
+            uri.host = id.uuidString.lowercased()
+            uri.path = links.path
+            guard let address = uri.url?.absoluteString else { return fail("invalid markdown path") }
+            webkit_web_view_load_uri(cast(webView), address)
+            return
+        }
         switch overlay.source {
-        case .replica(let path):
+        case .unreadable(let reason): fail(reason)
+        case .text:
+            textPage?.load()
+        case .image, .markdown, .document:
+            loadGeneratedPage(overlay.source, revision: sourceLoadRevision)
+        case .replica(let path, let content):
+            if case .text = content { return textPage?.load() ?? () }
+            if content != .html { return loadReplicaContent(path: path, content: content) }
             var uri = URLComponents()
             uri.scheme = HtmlSource.replicaScheme
             uri.host = id.uuidString.lowercased()
@@ -284,42 +312,18 @@ final class LinuxHtmlOverlayPage {
                 return
             }
             html.withCString { webkit_web_view_load_html(cast(webView), $0, nil) }
-        case .image(let path):
-            textLoad += 1
-            let load = textLoad
-            let pageID = id
-            DispatchQueue.global(qos: .userInitiated).async {
-                let page = ImageProbe.load(path: path).map { probe, data in
-                    ImagePage.html(data: data, mimeType: probe.mimeType)
-                }
-                runOnMain {
-                    MainActor.assumeIsolated {
-                        guard let self = LinuxHtmlOverlayRegistry.shared.existing(pageID), self.textLoad == load else { return }
-                        switch page {
-                        case .failure(let failure): self.fail(failure.description)
-                        case .success(let html):
-                            html.withCString { webkit_web_view_load_html(cast(self.webView), $0, nil) }
-                        }
-                    }
-                }
-            }
-        case .markdown(let path):
-            textLoad += 1
-            let load = textLoad
-            let pageID = id
-            let style = MarkdownAssets.shared.style
-            DispatchQueue.global(qos: .userInitiated).async {
-                let page = MarkdownProbe.load(path: path).map {
-                    MarkdownPage.html(markdown: $0.markdown, images: $0.images, style: style)
-                }
-                runOnMain {
-                    MainActor.assumeIsolated {
-                        guard let self = LinuxHtmlOverlayRegistry.shared.existing(pageID), self.textLoad == load else { return }
-                        switch page {
-                        case .failure(let failure): self.fail(failure.description)
-                        case .success(let html):
-                            html.withCString { webkit_web_view_load_html(cast(self.webView), $0, nil) }
-                        }
+        }
+    }
+
+    private func loadGeneratedPage(_ source: HtmlSource, revision: Int) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let loaded = LinuxFilePageLoader.load(source)
+            runOnMain {
+                MainActor.assumeIsolated {
+                    guard let self, !self.closed, self.sourceLoadRevision == revision else { return }
+                    switch loaded {
+                    case .failure(let failure): self.fail(failure.message)
+                    case .success(let content): self.displayGenerated(content)
                     }
                 }
             }
@@ -328,6 +332,7 @@ final class LinuxHtmlOverlayPage {
 
     func fail(_ message: String) {
         loadFailed = true
+        if overlay.source.kind == .image { imageLoadError = message; imageSource.clear() }
         store?.setHtmlLoadState(id, state: .failed, error: message)
         message.withCString { gtk_label_set_text(errorLabel, $0) }
         gtk_widget_set_visible(W(errorLabel), 1)
@@ -486,6 +491,7 @@ final class LinuxHtmlOverlayPage {
     func loadChanged(_ event: Int32) {
         switch event {
         case 0:
+            if imageLoadError != nil { return }
             loadFailed = false
             gtk_widget_set_visible(W(errorLabel), 0)
             store?.setHtmlLoadState(id, state: .loading, error: nil)

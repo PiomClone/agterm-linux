@@ -244,7 +244,7 @@ extension AppController {
             openDirectory()
         case .attachRemote:
             dismissPrimaryMenu()
-            attachRemote()
+            showRemoteAttach()
         case .commandPalette:
             dismissPrimaryMenu()
             showPalette()

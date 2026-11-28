@@ -1,6 +1,4 @@
 module CWebKit [system] {
     umbrella header "shim.h"
-    link "webkitgtk-6.0"
-    link "javascriptcoregtk-6.0"
     export *
 }

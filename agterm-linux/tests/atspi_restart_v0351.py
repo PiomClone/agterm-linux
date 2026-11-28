@@ -14,6 +14,14 @@ def verify_restart_v0351(env, state):
                     os.path.join(ROOT, "tests/login_shell_zsh_fixture.c"), "-ldl"], check=True)
     with open(os.path.join(state, "settings.json"), "w", encoding="utf-8") as file:
         json.dump({"restoreMode": "live", "closeGraceUndoEnabled": False}, file)
+    configured = env.get("AGTERM_TEST_COMMAND_SHELL")
+    if configured:
+        config = os.path.join(state, "config")
+        os.makedirs(config, exist_ok=True)
+        with open(os.path.join(config, "ghostty.conf"), "w", encoding="utf-8") as file:
+            file.write("config-file = " + os.path.join(config, "shell.ghostty") + "\n")
+        with open(os.path.join(config, "shell.ghostty"), "w", encoding="utf-8") as file:
+            file.write("command = " + configured + "\n")
     env = dict(env, LD_PRELOAD=fixture)
     process, _app = launch(env)
     try:
@@ -25,9 +33,18 @@ def verify_restart_v0351(env, state):
         def sessions():
             return [row for workspace in window_tree(env, window)["workspaces"] for row in workspace["sessions"]]
 
-        if env.get("AGTERM_TEST_LOGIN_SHELL") == "/usr/bin/fish":
+        if configured or env.get("AGTERM_TEST_LOGIN_SHELL") == "/usr/bin/fish":
             wait_for(lambda: any(row.get("foregroundShell") == "fish" for row in sessions()),
                      "Live fish did not start an integrated fish shell")
+
+        if configured:
+            with open(os.path.join(state, "config", "shell.ghostty"), "w", encoding="utf-8") as file:
+                file.write("command = /usr/bin/zsh\n")
+            created = request("session.new", args={"name": "latched shell"})
+            assert created["ok"], created
+            wait_for(lambda: any(row["id"] == created["result"]["id"] and row.get("foregroundShell") == "fish"
+                                 for row in sessions()), "config edit changed this app run's Live shell identity")
+            print("OK: Ghostty included command overrides password shell and remains latched", flush=True)
 
         pid_file = os.path.join(state, "old-job.pid")
         command = f"/bin/sh -c {shlex.quote('echo $$ > ' + shlex.quote(pid_file) + '; exec sleep 3600')}"
@@ -43,9 +60,13 @@ def verify_restart_v0351(env, state):
             return next(pane["paneID"] for pane in row["surfaces"] if pane["kind"] == "left")
 
         identity = pane_id()
+        address = session + ":" + identity
+        queued = request("msg.send", args={"recipients": [address], "body": "belongs to old job"})
+        assert queued["ok"] and queued["result"]["delivered"] == [address], queued
         bad = request("session.restart", session, {"pane": "left", "paneID": "unknown", "command": "sleep 3600"})
         assert not bad["ok"] and "unknown pane id" in bad["error"], bad
         assert os.path.exists(f"/proc/{old_job}"), "refused restart killed the foreground job"
+        assert request("msg.read", args={"identity": address})["result"]["messages"], "refused restart discarded mail"
         background = request("session.new", args={"name": "foreground while restarting"})
         assert background["ok"], background
         new_pid_file = os.path.join(state, "new-job.pid")
@@ -56,6 +77,7 @@ def verify_restart_v0351(env, state):
         assert receipt["paneID"].lower() == identity.lower(), receipt
         assert receipt["oldPid"] != receipt["newPid"], receipt
         assert pane_id() == identity, "restart changed the stable pane identity"
+        assert not request("msg.read", args={"identity": address})["result"]["messages"], "replacement inherited old job mail"
         assert next(row for row in sessions() if row["id"] == background["result"]["id"])["active"], \
             "background restart stole the active session"
         wait_for(lambda: os.path.exists(new_pid_file), "new foreground job did not start")

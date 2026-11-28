@@ -19,7 +19,8 @@ struct SidebarSnapshot: Equatable {
         /// add-session tooltip; `setExpanded` only hides the list box.
         var expanded: Bool
         var tint: SidebarTint?
-        var iconVisible: Bool = true
+        var iconVisible = true
+        var chevronVisible = true
     }
 
     struct RowContent: Equatable {
@@ -38,8 +39,10 @@ struct SidebarSnapshot: Equatable {
         var hasCompanions = false
         var expanded = true
         var foldedAttention: String?
-        var iconVisible: Bool = true
-        var infoSpans: [SessionInfoSpan]?
+        var foldedColor: String?
+        var iconVisible = true
+        var info: SessionInfo?
+        var infoFontSize = AppSettings.defaultSidebarFontSize
 
         var disconnected: Bool { remote && notice != nil }
 
@@ -110,15 +113,20 @@ extension SidebarSnapshot {
                                              flaggedView: flaggedView, renamingID: renaming?.id, expandedParentIDs: expandedParentIDs)
         var snapshot = SidebarSnapshot()
         if flaggedTree {
-            snapshot.sections = store.workspaces.compactMap { workspace in
+            snapshot.sections = store.displayWorkspaces.compactMap { workspace in
                 let flagged = workspace.sessions.filter(\.flagged)
                 guard !flagged.isEmpty else { return nil }
+                if workspace.isRoot {
+                    return builder.section(key: .workspace(workspace.id), header: nil,
+                                           sessions: flagged, expanded: true, showsHint: false)
+                }
                 let expanded = expandedWorkspaceIDs.contains(workspace.id)
                 let header = HeaderContent(name: workspace.name,
                                            renaming: builder.renamingID == workspace.id,
                                            focusMember: store.focusedWorkspaceIDs.contains(workspace.id),
                                            addVisible: false, expanded: expanded, tint: workspace.tint,
-                                           iconVisible: !settings.isInterfaceElementHidden(.workspaceIcons))
+                                           iconVisible: !settings.isInterfaceElementHidden(.workspaceIcons),
+                                           chevronVisible: !settings.isInterfaceElementHidden(.workspaceChevrons))
                 return builder.section(key: .workspace(workspace.id), header: header,
                                        sessions: flagged, expanded: expanded, showsHint: false)
             }
@@ -131,7 +139,12 @@ extension SidebarSnapshot {
             snapshot.sections = [builder.section(key: .flagged, header: nil, sessions: sessions,
                                                  expanded: true, showsHint: sessions.isEmpty)]
         } else {
-            snapshot.sections = store.visibleWorkspaces.map { workspace in
+            snapshot.sections = store.visibleWorkspaces.compactMap { workspace in
+                if workspace.isRoot {
+                    guard !workspace.sessions.isEmpty else { return nil }
+                    return builder.section(key: .workspace(workspace.id), header: nil,
+                                           sessions: workspace.sessions, expanded: true, showsHint: false)
+                }
                 let expanded = expandedWorkspaceIDs.contains(workspace.id)
                 let header = HeaderContent(
                     name: workspace.name,
@@ -139,7 +152,8 @@ extension SidebarSnapshot {
                     focusMember: store.focusedWorkspaceIDs.contains(workspace.id),
                     addVisible: !settings.isInterfaceElementHidden(.workspaceAddSession),
                     expanded: expanded, tint: workspace.tint,
-                    iconVisible: !settings.isInterfaceElementHidden(.workspaceIcons))
+                    iconVisible: !settings.isInterfaceElementHidden(.workspaceIcons),
+                    chevronVisible: !settings.isInterfaceElementHidden(.workspaceChevrons))
                 return builder.section(key: .workspace(workspace.id), header: header,
                                        sessions: workspace.sessions, expanded: expanded,
                                        showsHint: false)
@@ -180,12 +194,8 @@ private struct SidebarSnapshotBuilder {
         let glyph = LinuxStatusGlyphPresentation(indicator: session.agentIndicator, settings: settings)
         let unseen = session.unseenCount
         let badged = unseen > 0 && (settings.notificationBadgeEnabled ?? true)
-        let showsInfo: Bool = switch settings.effectiveSessionInfoDisplay {
-        case .off: false
-        case .flagged: store.sidebarMode == .flagged
-        case .always: true
-        }
-        let infoSpans = showsInfo ? session.effectiveInfo?.spans : nil
+        let folded = !flattenCompanions && !session.isExpanded && !expandedParentIDs.contains(session.id)
+            ? store.companionsByStatus(of: session.id) : []
         return SidebarSnapshot.RowContent(
             name: flaggedView && settings.effectiveFlaggedViewLayout == .flat && !renaming
                 ? LinuxSidebarPolicy.flaggedRowLabel(for: session, in: store)
@@ -202,10 +212,18 @@ private struct SidebarSnapshotBuilder {
             shown: flattenCompanions || store.parent(of: session).map { $0.isExpanded || expandedParentIDs.contains($0.id) } != false,
             hasCompanions: !flattenCompanions && !store.companions(of: session.id).isEmpty,
             expanded: session.isExpanded || expandedParentIDs.contains(session.id),
-            foldedAttention: !flattenCompanions && !session.isExpanded && !expandedParentIDs.contains(session.id)
-                ? store.companionsNeedingAttention(of: session.id).map(\.displayName).joined(separator: ", ").linuxTrimmedOrNil : nil,
+            foldedAttention: folded.isEmpty ? nil : "companions: " + folded.map { "\($0.displayName) \($0.agentIndicator.status.rawValue)" }.joined(separator: ", "),
+            foldedColor: folded.first.flatMap { LinuxStatusGlyphPresentation(indicator: $0.agentIndicator, settings: settings)?.colorHex },
             iconVisible: !settings.isInterfaceElementHidden(.sessionIcons),
-            infoSpans: infoSpans)
+            info: visibleInfo(session), infoFontSize: settings.effectiveSidebarFontSize)
+    }
+
+    private func visibleInfo(_ session: Session) -> SessionInfo? {
+        switch settings.effectiveSessionInfoDisplay {
+        case .always: session.effectiveInfo
+        case .flagged: store.sidebarMode == .flagged ? session.effectiveInfo : nil
+        case .off: nil
+        }
     }
 }
 

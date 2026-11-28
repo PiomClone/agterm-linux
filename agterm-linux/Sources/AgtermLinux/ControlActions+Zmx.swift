@@ -193,13 +193,18 @@ extension AppController {
     }
 
     func attachRemoteSession(host: String, session remoteID: String,
-                             tree: ControlRemoteTree, parent: UUID? = nil, select: Bool = true, tint: SidebarTint? = nil) -> ControlResponse {
+                             tree: ControlRemoteTree, parent: UUID? = nil, select: Bool = true, tint: SidebarTint? = nil,
+                             placementWorkspace: UUID? = nil, workspaceTarget: ControlAttachWorkspace? = nil,
+                             claimLead: Bool = true) -> ControlResponse {
         guard let remote = tree.sessions.first(where: { $0.id == remoteID }) else {
             return ControlResponse(ok: false, error: "no attachable session \(remoteID) on \(host)")
         }
-        guard let workspace = parent.flatMap({ store.workspace(forSession: $0)?.id }) ?? store.currentWorkspaceID else {
-            return ControlResponse(ok: false, error: "no window to attach into")
+        let matchingParents = store.workspaces.flatMap(\.sessions).filter { row in
+            row.parentID == nil && row.remoteHost == host && remote.parent != nil
+                && row.remotePresentation?.binding.remoteSessionID == remote.parent
+                && row.remotePresentation?.binding.origin?.endpoint == tree.endpoint
         }
+        let parent = parent ?? (matchingParents.count == 1 ? matchingParents.first?.id : nil)
         let byRole = Dictionary(remote.panes.map { (ZmxPaneRole(controlName: $0.pane), $0.daemon) },
                                 uniquingKeysWith: { first, _ in first })
         guard byRole.count == remote.panes.count, let left = byRole[.left] else {
@@ -207,7 +212,7 @@ extension AppController {
         }
         let primary: String
         let split: String?
-        let leads = (left: ZmxLeadAttachment(claim: true), right: ZmxLeadAttachment(claim: true))
+        let leads = (left: ZmxLeadAttachment(claim: claimLead), right: ZmxLeadAttachment(claim: claimLead))
         do {
             primary = try RemoteSession.attachPaneCommand(
                 host: host, endpoint: tree.endpoint, daemon: left,
@@ -222,9 +227,17 @@ extension AppController {
         } catch {
             return ControlResponse(ok: false, error: "\(host) reported a session agterm cannot address")
         }
+        let workspace: UUID
+        if let existing = parent.flatMap({ store.workspace(forSession: $0)?.id }) ?? placementWorkspace { workspace = existing } else {
+            switch attachWorkspace(workspaceTarget) {
+            case .failure(let response): return response
+            case .success(let id): workspace = id
+            }
+        }
         guard let created = store.addSession(
             toWorkspace: workspace, cwd: Self.homeCwd, command: primary,
-            name: remote.name, wait: true, select: select, remoteHost: host, tint: tint, parentID: parent
+            name: remote.name, wait: true, select: select, remoteHost: host, remoteSessionID: remote.id,
+            tint: tint, parentID: parent
         ) else {
             return ControlResponse(ok: false, error: "could not create the session")
         }
@@ -244,36 +257,10 @@ extension AppController {
         }
         let origin = RemoteBinding.Origin(host: host, endpoint: tree.endpoint, sessionName: remote.name)
         store.bindRemote(RemoteBinding(remoteSessionID: remote.id, daemonsByLocalPane: daemons,
-                                       presentationVersion: tree.presentation, origin: origin),
+                                       presentationVersion: tree.presentation, origin: origin, originHeadless: tree.headless == true),
                          forSession: created.id)
         reconcile(focusActive: select)
         if select { sessionFocusTarget(for: created.id, wantSplit: created.splitFocused)?.grabFocus() }
         return ControlResponse(ok: true, result: ControlResult(id: created.id.uuidString, parent: parent?.uuidString))
-    }
-
-    var configuredRemotes: [RemoteEntry] {
-        let settings = linuxSettingsStore().load()
-        let configDir = ConfigPaths.configDirectory(
-            setting: settings.configDirectory,
-            stateDir: ProcessInfo.processInfo.environment["AGT_STATE_DIR"],
-            home: FileManager.default.homeDirectoryForCurrentUser
-        )
-        let remotesURL = ConfigPaths.remotesPath(configDirectory: configDir)
-        return (try? RemotesFile.load(at: remotesURL).remotes.entries) ?? []
-    }
-
-    func attachRemote() {
-        let remotes = configuredRemotes
-        guard let first = remotes.first else { return }
-        if remotes.count == 1 {
-            let emptyTree = ControlRemoteTree(host: first.destination, endpoint: ControlZmxEndpoint(executable: "", socketDirectory: ""), sessions: [])
-            _ = attachRemoteSession(host: first.destination, session: "", tree: emptyTree)
-            return
-        }
-        let items = remotes.map {
-            ControlPickItem(id: $0.destination, label: $0.label, subtitle: $0.label == $0.destination ? nil : $0.destination)
-        }
-        let pick = PendingPick(id: UUID().uuidString, items: items, prompt: "Attach from which remote?")
-        _ = openPick(pick, window: windowID.uuidString, follow: true)
     }
 }

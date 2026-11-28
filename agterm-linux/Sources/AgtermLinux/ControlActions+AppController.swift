@@ -37,7 +37,7 @@ extension AppController: ControlActions {
 
     func resolveWorkspaceResponse(_ target: String?) -> ResolveResponse<UUID> {
         let candidates = store.workspaces.map(\.id)
-        switch ControlResolve.resolve(target ?? "active", candidates: candidates, active: store.currentWorkspaceID) {
+        switch store.resolveWorkspaceTarget(target?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "active") {
         case .resolved(let id): return .success(id)
         case .ambiguous, .notFound: return .failure(resolveError("workspace", target: target, candidates: candidates))
         }
@@ -101,9 +101,11 @@ extension AppController: ControlActions {
             }, app: LinuxAppMetadata.identity,
             flaggedLayout: linuxSettingsStore().load().effectiveFlaggedViewLayout,
             htmlZoom: linuxSettingsStore().load().effectiveHtmlOverlayZoom,
-            linkOpenMode: linuxSettingsStore().load().effectiveLinkOpenMode
+            linkOpenMode: linuxSettingsStore().load().effectiveLinkOpenMode,
+            sidebarDensity: linuxSettingsStore().load().effectiveSidebarDensity
         )
-        let tree = projectingLinuxAutoFollow(baseTree)
+        var tree = projectingLinuxAutoFollow(baseTree)
+        tree.remote = library.remoteNode(for: windowID)
         return ControlResponse(ok: true, result: ControlResult(tree: tree))
     }
 
@@ -220,7 +222,7 @@ extension AppController: ControlActions {
     }
 
     func selectWorkspace(_ target: String?, window: String?) -> ControlResponse {
-        switch resolveWorkspaceResponse(target) {
+        switch resolveNamedWorkspaceResponse(target) {
         case .failure(let response): return response
         case .success(let id):
             if let first = store.workspaces.first(where: { $0.id == id })?.sessions.first {
@@ -238,7 +240,7 @@ extension AppController: ControlActions {
     }
 
     func renameWorkspace(_ target: String?, window: String?, name: String) -> ControlResponse {
-        switch resolveWorkspaceResponse(target) {
+        switch resolveNamedWorkspaceResponse(target) {
         case .failure(let response): return response
         case .success(let id):
             store.renameWorkspace(id, to: name)
@@ -248,7 +250,7 @@ extension AppController: ControlActions {
     }
 
     func deleteWorkspace(_ target: String?, window: String?) -> ControlResponse {
-        switch resolveWorkspaceResponse(target) {
+        switch resolveNamedWorkspaceResponse(target) {
         case .failure(let response): return response
         case .success(let id):
             guard store.canRemoveWorkspace else { return err("cannot delete last workspace") }
@@ -328,7 +330,7 @@ extension AppController: ControlActions {
     }
 
     func moveWorkspace(_ target: String?, window: String?, direction: ReorderDirection) -> ControlResponse {
-        switch resolveWorkspaceResponse(target) {
+        switch resolveNamedWorkspaceResponse(target) {
         case .failure(let response): return response
         case .success(let id):
             store.reorderWorkspace(id, direction)
@@ -374,7 +376,7 @@ extension AppController: ControlActions {
         switch resolveSessionResponse(target) {
         case .failure(let response): return response
         case .success(let id):
-            store.clearUnseen(id)
+            store.markSeen(id)
             syncSidebar()
             return ok(id)
         }
@@ -447,13 +449,24 @@ extension AppController: ControlActions {
     }
 
     func scratchSession(_ target: String?, window: String?, mode: String?, command: String?) -> ControlResponse {
+        scratchSession(target, window: window, mode: mode, command: command, follow: false)
+    }
+
+    func scratchSession(_ target: String?, window: String?, mode: String?, command: String?, follow: Bool) -> ControlResponse {
         switch resolveSessionResponse(target) {
         case .failure(let response): return response
         case .success(let id):
             guard let session = store.session(withID: id) else { return err("no such session") }
             guard let parsed = ControlToggleMode.parse(mode) else { return err("invalid scratch mode: \(mode ?? "toggle")") }
-            if parsed.desiredValue(current: session.scratchActive) != session.scratchActive {
-                store.toggleScratch(id)
+            let want = parsed.desiredValue(current: session.scratchActive)
+            let replacingVisible = want && session.scratchActive && session.scratchSurface != nil && !(command ?? "").isEmpty
+            if want, let command, !command.isEmpty {
+                store.replaceScratch(id, emitVisibility: !replacingVisible)
+                session.scratchCommand = command
+            }
+            if want, follow, store.selectedSessionID != id { store.selectSession(id) }
+            if want != session.scratchActive {
+                store.toggleScratch(id, emitVisibility: !replacingVisible)
             }
             reconcile()
             updateToggleIcons()
@@ -496,13 +509,7 @@ extension AppController: ControlActions {
             }
             _ = store.applySplitRatio(ratio, forSession: id)
             if let paned = sessionPanes[id] {
-                let extent = session.splitAxis == .topBottom
-                    ? gtk_widget_get_height(W(paned)) : gtk_widget_get_width(W(paned))
-                let applied = session.splitRatio ?? AppStore.splitRatioDefault
-                gtk_paned_set_position(
-                    paned,
-                    Int32(Double(max(1, extent)) * panedFraction(applied, session: id))
-                )
+                scheduleSplitRatioRestore(sessionID: id, paned: paned)
             }
             return ok(id)
         }
@@ -823,7 +830,13 @@ extension AppController: ControlActions {
     }
 
     func pasteSession(_ target: String?, window: String?, pane: StatusPane?) -> ControlResponse {
-        performSessionBinding(target, action: "paste_from_clipboard", pane: pane)
+        switch pasteSurface(target, pane: pane) {
+        case .failure(let response): return response
+        case .success(let surface):
+            if let reason = surface.pasteRefusal { return err(reason) }
+            surface.userPaste()
+            return ok(surface.sessionID)
+        }
     }
 
     func selectAllSession(_ target: String?, window: String?) -> ControlResponse {
@@ -932,7 +945,19 @@ extension AppController: ControlActions {
 
     func clearRecentClosedItems() -> ControlResponse {
         let affected = gLibrary.recentClosedItems.count
-        gLibrary.clearRecentClosedItems()
+        guard gLibrary.clearRecentClosedItems() else { return err(RecentClearError.persistenceFailed) }
         return ControlResponse(ok: true, result: ControlResult(affected: affected))
+    }
+
+    func clearRestoreCommands() -> ControlResponse {
+        for ctl in gWindows.values {
+            for session in ctl.store.workspaces.flatMap(\.sessions) {
+                session.foregroundCommand = nil
+                session.splitForegroundCommand = nil
+                session.clearPendingForegroundCommands()
+            }
+        }
+        gLibrary.saveAllOpen()
+        return ok()
     }
 }

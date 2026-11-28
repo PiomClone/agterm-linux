@@ -13,6 +13,7 @@ struct LinuxControlDispatcher {
     let actions: AppController
 
     func dispatch(_ request: ControlRequest) -> ControlResponse? {
+        if let response = ControlDispatcher(actions: actions).dispatchSynchronous(request) { return response }
         if let response = dispatchNewParityCommand(request) { return response }
         switch request.cmd {
         case .tree:
@@ -40,7 +41,9 @@ struct LinuxControlDispatcher {
                 .themeSet, .themeList, .sidebar, .sidebarMode, .sidebarFlaggedLayout, .sidebarExpand,
                 .sidebarCollapse, .sidebarWidth, .restoreClear, .restoreCapture, .recentClear, .version:
             return dispatchAppCommand(request)
-        case .windowGo, .windowRename, .windowResize, .windowMove, .windowZoom, .windowFullscreen, .windowMinimize:
+        case .windowRename, .windowResize, .windowMove, .windowZoom, .windowFullscreen, .windowMinimize:
+            return dispatchWindowCommand(request)
+        case .windowGo:
             return dispatchWindowCommand(request)
         case .pickOpen, .pickResult, .pickCancel:
             return dispatchPickCommand(request)
@@ -454,8 +457,8 @@ struct LinuxControlDispatcher {
             return actions.copySessionSelection(request.target, window: request.args?.window)
         case .sessionPaste:
             let pane = request.args?.pane.flatMap(StatusPane.init(controlName:))
-            guard request.args?.pane == nil || pane != nil else {
-                return ControlResponse(ok: false, error: "--pane must be left, right, or scratch")
+            if let rawPane = request.args?.pane, pane == nil {
+                return ControlResponse(ok: false, error: "invalid pane: \(rawPane)")
             }
             return actions.pasteSession(request.target, window: request.args?.window, pane: pane)
         case .sessionSelectAll:
@@ -644,10 +647,6 @@ struct LinuxControlDispatcher {
     }
 
     private func dispatchAppCommand(_ request: ControlRequest) -> ControlResponse {
-        let pane = request.args?.pane.flatMap(StatusPane.init(controlName:))
-        if request.args?.pane != nil, pane == nil {
-            return ControlResponse(ok: false, error: "--pane must be left, right, or scratch")
-        }
         switch request.cmd {
         case .sidebarFlaggedLayout:
             guard let mode = ControlFlaggedLayoutMode.parse(request.args?.mode) else {
@@ -778,8 +777,8 @@ struct LinuxControlDispatcher {
             return ControlResponse(ok: false, error: "--lines must be greater than 0")
         }
         let pane = request.args?.pane.flatMap(StatusPane.init(controlName:))
-        guard request.args?.pane == nil || pane != nil else {
-            return ControlResponse(ok: false, error: "--pane must be left, right, or scratch")
+        if let rawPane = request.args?.pane, pane == nil {
+            return ControlResponse(ok: false, error: "invalid pane: \(rawPane)")
         }
         return actions.readSessionText(request.target, window: request.args?.window,
                                        options: ControlSessionTextOptions(pane: pane,
@@ -807,9 +806,6 @@ struct LinuxControlDispatcher {
             )
         }
     }
-}
-
-extension LinuxControlDispatcher {
 
     private func dispatchFont(_ request: ControlRequest, action: String) -> ControlResponse {
         let pane = request.args?.pane.flatMap(StatusPane.init(controlName:))

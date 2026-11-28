@@ -54,6 +54,11 @@ This is for callbacks that fire off-main (libghostty's C callbacks, worker-queue
 GTK or main-actor state.
 `GhosttyApp.scheduleTick` is the same pattern hand-rolled with a coalescing flag.
 `runOnMain` exists only in the Linux target.
+Terminal link opens also take this hop when the callback already runs on the main thread.
+libghostty can hold surface locks during `GHOSTTY_ACTION_OPEN_URL`; selecting a session inline can
+reconcile or free that surface and deadlock the UI and control socket.
+`GhosttyApp.queueTerminalLink` copies the URL and reveal modifier, then checks the weak surface again
+after the callback returns.
 Host-free `agtermCore` uses `MainActorHop.enqueue` for nonisolated observation callbacks such as pane focus.
 Its lock-protected scheduler defaults to Dispatch on macOS; `installGLibMainTimer()` installs the GLib hop
 before any store exists.
@@ -70,13 +75,11 @@ default.
 Each schedule becomes one one-shot `g_timeout_add_full` source (`GLibMainTimerSource`), retained as the
 source's user data and released by its destroy notify on both the fire and the cancel path.
 
-**Own a repeating or long-lived timer** — call `g_timeout_add` directly from the Linux target, as three
-coordinators do: `LinuxAutoFollowCoordinator` (the idle tick), `SplitRatioRestoreCoordinator` (a 50 ms
-divider-restore poll, `AppControllerSurfaces.scheduleSplitRatioRestore`, returning `G_SOURCE_CONTINUE`
-until the paned has a width), and `BlinkPhaseCoordinator` (the status glyph's pulse, which
-`windowWillClose` cancels only AFTER emptying the glyph maps, so the cancel's normalizing pass and any
-later resync resolve nothing).
-Each owns its `guint` source id plus its own `g_source_remove` cancel.
+**Own a repeating or long-lived timer** — call `g_timeout_add` directly from the Linux target.
+`LinuxAutoFollowCoordinator` owns the idle tick and `BlinkPhaseCoordinator` owns the status glyph's pulse,
+which `windowWillClose` cancels only AFTER emptying the glyph maps, so the cancel's normalizing pass and any
+later resync resolve nothing.
+Each owns its `guint` source id and `g_source_remove` cancel.
 `MainTimer` is deliberately one-shot; a subsystem that owns a re-arming timer keeps that logic on the Linux
 side rather than growing the shared seam.
 
@@ -86,9 +89,12 @@ for.
 `SidebarScrollRetryCoordinator` uses it to scroll a just-revealed sidebar row into view once GTK has
 allocated both the row and its containing list box (why both: `agterm-linux/docs/sidebar.md`), bounded by
 `LinuxSidebarPolicy.scrollRetryTicks` — a best-effort budget, not a guarantee that layout completes within it.
-The id is WIDGET-scoped — `gtk_widget_remove_tick_callback(widget, id)`, never `g_source_remove` — so the
-coordinator holds the row alongside the id, keeps at most one request, supersedes it on the next request,
-and is cancelled when its own row detaches, before a sidebar rebuild, and in `windowWillClose`.
+`SplitRatioRestoreCoordinator` keeps saved ratios pending while their paned is unmapped; the paned's `map`
+signal arms a frame callback that waits through a layout frame before applying the position.
+After window registration, already-mapped pending restores are resumed because initial mapping can occur
+inside the controller initializer before callbacks can resolve it through the window registry.
+Both callback ids are WIDGET-scoped — `gtk_widget_remove_tick_callback(widget, id)`, never `g_source_remove` —
+and their owners cancel them when the associated widget or window is torn down.
 
 ## Rules
 
@@ -107,17 +113,9 @@ and is cancelled when its own row detaches, before a sidebar rebuild, and in `wi
   than taking a grace argument, so it can neither drift from the core finalizer nor be handed a shorter grace
   that would reap a surface a pending undo still owns.
 
-**One deliberate exception**, so a grep of the rule does not look like an unreported violation: the
-`withObservationTracking` `onChange` in `agtermCore/Sources/agtermCore/AppStore+AutoFollow.swift` still uses
-`DispatchQueue.main.async`.
-That callback is nonisolated and can run off-main, so it is a thread hop.
-`MainActorHop` can express such a hop, but this inherited macOS observer remains unchanged because Linux
-does not register it.
-It is also unreachable under GTK: the observer is registered only on the off→on `setAutoFollow(timeout:)`
-edge, which the port never takes (`LinuxSettingsController.applyAutoFollowSettings` always passes
-`timeout: nil` and hands the runtime to `LinuxAutoFollowCoordinator`).
-Its deferred half, `scheduleAutoFollowRearm`, IS main-actor code and goes through
-`MainTimer.schedule(after: 0)`.
+The shared AutoFollow observer uses `MainActorHop` for its nonisolated observation callback.
+Its deferred rearm uses `MainTimer.schedule(after: 0)`.
+Linux still delegates the recurring attention timer to `LinuxAutoFollowCoordinator`.
 
 If a debounce, delay, or grace window "does nothing on Linux", check which mechanism scheduled it before
 suspecting the logic — that symptom is almost always this contract.
@@ -135,6 +133,20 @@ its own input writer and prevent EOF during shutdown.
 `waitid(WNOWAIT)` keeps an exited PID reserved until the status lock is held and `waitpid` reaps it.
 Cancellation therefore cannot signal a PID that has already been reused.
 The callers restore the pre-launch GDK environment before passing it to the adapter.
+Remote catalog operations also start hidden Live panes through this adapter and zmx's detached-create mode.
+They resolve the same launch seed as the eventual terminal widget, then refresh catalog evidence before answering the receipt.
+Widget realization attaches to the existing daemon; it does not run the creation command again.
+
+## Held process exit and control reads
+
+libghostty's POSIX reader must drain readable data when `poll` reports both `POLLIN` and `POLLHUP`.
+The hangup alone does not mean the master has no unread tail.
+The Linux bridge carries `ghostty-drain-readable-hangup.patch`; the startup-query regression forces those real OS flags.
+
+A synchronous control read can also wait on a daemon that exits while the held-exit callback is queued on GLib.
+For an uncovered held pane whose daemon socket is gone, the read retires the cached lead immediately and reads the retained surface.
+It does not do this for covered or reconnecting panes, or when a live/unresponsive daemon's socket still exists.
+The callback remains safe to run later and performs the same idempotent lead cleanup.
 
 ## Testing through the seam
 

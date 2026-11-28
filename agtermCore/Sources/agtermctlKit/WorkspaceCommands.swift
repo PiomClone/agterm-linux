@@ -6,7 +6,7 @@ import agtermCore
 struct Workspace: ParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Workspace commands.",
-        subcommands: [New.self, Rename.self, Delete.self, Select.self, Go.self, Move.self, Focus.self, Filter.self,
+        subcommands: [New.self, Rename.self, Delete.self, Detach.self, Reattach.self, Select.self, Go.self, Move.self, Focus.self, Filter.self,
                       FlagCommand.self, Collapse.self, Expand.self, Tint.self]
     )
 
@@ -16,11 +16,12 @@ struct Workspace: ParsableCommand {
         @Flag(name: .long, help: "Create the workspace collapsed in the sidebar.") var collapsed = false
         @OptionGroup var tint: TintCreateOptions
         @OptionGroup var options: ClientOptions
+        @OptionGroup var operation: OperationOptions
         var echoesResultID: Bool { true }
 
         func makeRequest() throws -> ControlRequest {
-            ControlRequest(cmd: .workspaceNew, args: options.withWindow(tint.apply(to:
-                ControlArgs(name: name, collapsed: collapsed ? true : nil))))
+            operation.stamp(ControlRequest(cmd: .workspaceNew, args: options.withWindow(tint.apply(to:
+                ControlArgs(name: name, collapsed: collapsed ? true : nil)))))
         }
     }
 
@@ -29,9 +30,11 @@ struct Workspace: ParsableCommand {
         @Argument(help: "New workspace name.") var name: String
         @OptionGroup var target: TargetOptions
         @OptionGroup var options: ClientOptions
+        @OptionGroup var operation: OperationOptions
 
         func makeRequest() throws -> ControlRequest {
-            ControlRequest(cmd: .workspaceRename, target: target.target, args: options.withWindow(ControlArgs(name: name)))
+            operation.stamp(ControlRequest(cmd: .workspaceRename, target: target.target,
+                                           args: options.withWindow(ControlArgs(name: name))))
         }
     }
 
@@ -39,9 +42,10 @@ struct Workspace: ParsableCommand {
         static let configuration = CommandConfiguration(abstract: "Delete a workspace.")
         @OptionGroup var target: TargetOptions
         @OptionGroup var options: ClientOptions
+        @OptionGroup var operation: OperationOptions
 
         func makeRequest() throws -> ControlRequest {
-            ControlRequest(cmd: .workspaceDelete, target: target.target, args: options.withWindow())
+            operation.stamp(ControlRequest(cmd: .workspaceDelete, target: target.target, args: options.withWindow()))
         }
     }
 
@@ -74,9 +78,11 @@ struct Workspace: ParsableCommand {
         @Option(name: .long, help: "Direction: up, down, top, or bottom.") var to: String
         @OptionGroup var target: TargetOptions
         @OptionGroup var options: ClientOptions
+        @OptionGroup var operation: OperationOptions
 
         func makeRequest() throws -> ControlRequest {
-            ControlRequest(cmd: .workspaceMove, target: target.target, args: options.withWindow(ControlArgs(to: to)))
+            operation.stamp(ControlRequest(cmd: .workspaceMove, target: target.target,
+                                           args: options.withWindow(ControlArgs(to: to))))
         }
     }
 
@@ -86,7 +92,7 @@ struct Workspace: ParsableCommand {
     /// `validNamesList`/`helpPhrase`/`validNamesPhrase`), so a new case reaches each and cannot drift from it.
     struct Focus: RequestCommand {
         static let configuration = CommandConfiguration(
-            abstract: "Mark a workspace in the sidebar focus set (\(ControlWorkspaceFocusMode.validNamesList))."
+            abstract: "Mark a workspace in the sidebar focus set (\(ControlWorkspaceFocusMode.validNamesList)); use --target root for the top-level sessions."
         )
         @Argument(help: "Mode: \(ControlWorkspaceFocusMode.helpPhrase).")
         var mode: String = ControlWorkspaceFocusMode.toggle.rawValue
@@ -133,12 +139,13 @@ struct Workspace: ParsableCommand {
     /// invert; the read-back is each session's `flagged` in `tree`.
     struct FlagCommand: RequestCommand {
         static let configuration = CommandConfiguration(
-            commandName: "flag", abstract: "Flag or unflag every session in a workspace (on|off|toggle)."
+            commandName: "flag", abstract: "Flag or unflag every session in a workspace (on|off|toggle); use --target root for the top-level sessions."
         )
         @Argument(help: "Mode: on, off, or toggle (default; unflags only when every session is flagged).")
         var mode: String = "toggle"
         @OptionGroup var target: TargetOptions
         @OptionGroup var options: ClientOptions
+        @OptionGroup var operation: OperationOptions
 
         func validate() throws {
             guard ["on", "off", "toggle"].contains(mode) else {
@@ -147,7 +154,7 @@ struct Workspace: ParsableCommand {
         }
 
         func makeRequest() throws -> ControlRequest {
-            ControlRequest(cmd: .workspaceFlag, target: target.target, args: options.withWindow(ControlArgs(mode: mode)))
+            operation.stamp(ControlRequest(cmd: .workspaceFlag, target: target.target, args: options.withWindow(ControlArgs(mode: mode))))
         }
     }
 

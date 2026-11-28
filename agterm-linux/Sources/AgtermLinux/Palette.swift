@@ -16,6 +16,12 @@ extension AppController {
         // (LinuxPaletteRow.searchKeys keeps a composite key), so you can find by chord.
         // Omit fixed commands that would be no-ops in the current UI state (shared visibility predicates).
         let activeSession = store.selectedSessionID.flatMap { store.session(withID: $0) }
+        let remoteActions = LinuxRemoteCatalogs.windows[windowID]?.actions
+        let recent = if let remoteActions {
+            !(remoteActions.recentItems?.isEmpty ?? true)
+        } else {
+            !library.recentClosedItems.isEmpty || !library.remoteRecentClosedItems.isEmpty
+        }
         let paletteContext = PaletteContext(canRemoveWorkspace: store.canRemoveWorkspace,
                                             hasFlaggedSessions: !store.flaggedSessions.isEmpty,
                                             sidebarShowsWorkspaceTree: store.sidebarMode == .tree,
@@ -29,8 +35,9 @@ extension AppController {
                                             canStepWindows: library.canStepWindows,
                                             activeSessionHasSplit: activeSession?.hasSplit ?? false,
                                             activeSplitAxis: activeSession?.splitAxis,
-                                            hasPendingClose: store.pendingCloseSummary != nil,
-                                            hasRecentClosed: !library.recentClosedItems.isEmpty,
+                                            hasPendingClose: store.pendingCloseSummary != nil || !(remoteActions?.undoIDs.isEmpty ?? true)
+                                                || library.attachedUndos[windowID] != nil,
+                                            hasRecentClosed: recent,
                                             hasActiveSession: activeSession != nil,
                                             attentionNavigationAcrossWindows: store.attentionNavigationAcrossWindows,
                                             hasSessions: store.workspaces.contains { !$0.sessions.isEmpty },
@@ -40,12 +47,18 @@ extension AppController {
                                             dashboardOpen: dashboard.isOpen,
                                             pickerActive: pickController.pending != nil,
                                             activeSessionHasOverlay: !(activeSession?.hideableOverlaySlots(nil).isEmpty ?? true),
-                                            activeSessionIsPage: activeSession?.content == .page)
+                                            activeSessionIsPage: activeSession?.content == .page,
+                                            activeSessionIsCompanion: activeSession?.parentID != nil,
+                                            activeSessionIsRemote: activeSession?.remoteHost != nil,
+                                            remoteWindow: store.isRemoteWindow,
+                                            remoteConnected: remoteActions?.mirror.state == .connected,
+                                            activeWorkspaceIsRoot: store.isCurrentWorkspaceRoot,
+                                            hasRootWorkspace: store.rootWorkspace != nil)
         var items: [LinuxPaletteItem] = PaletteCommand.allCases.filter { $0.isVisible(in: paletteContext) }.map { cmd in
             let row = LinuxPaletteRow.action(cmd, in: paletteContext, chord: cmd.builtinAction.flatMap(resolvedChord(for:)))
             return (row: row, run: run(for: cmd))
         }
-        if !library.recentClosedItems.isEmpty {
+        if recent {
             items.append((row: LinuxPaletteRow(title: "Clear Recent Items"), run: { self.clearRecentHistory() }))
         }
         if activeSession != nil {
@@ -59,7 +72,7 @@ extension AppController {
         items.append((row: LinuxPaletteRow(title: "About agterm"), run: { self.showAbout() }))
         // Linux has no global macOS-style Edit menu; expose the same terminal actions in the command palette.
         items.append((row: LinuxPaletteRow(title: "Copy Selection"), run: { self.activeSurface()?.performBindingAction("copy_to_clipboard") }))
-        items.append((row: LinuxPaletteRow(title: "Paste"), run: { self.activeSurface()?.performBindingAction("paste_from_clipboard") }))
+        items.append((row: LinuxPaletteRow(title: "Paste"), run: { self.activeSurface()?.userPaste() }))
         items.append((row: LinuxPaletteRow(title: "Select All"), run: { self.activeSurface()?.performBindingAction("select_all") }))
         // Dynamic: explicitly reopen persisted closed windows, matching upstream's "Open Window" palette
         // rows. Other live windows remain available as Linux-only switch targets. Both paths use
@@ -75,9 +88,9 @@ extension AppController {
         }
         // Dynamic: move the active session to any OTHER workspace.
         if let sid = store.selectedSessionID, let current = store.workspace(forSession: sid) {
-            for ws in store.workspaces where ws.id != current.id {
+            for ws in store.displayWorkspaces where ws.id != current.id || activeSession?.parentID != nil {
                 let target = ws.id
-                items.append((row: LinuxPaletteRow(title: "Move Session to \(ws.name)"), run: { self.moveActiveSession(to: target) }))
+                items.append((row: LinuxPaletteRow(title: "Move Session to \(ws.label)"), run: { self.moveActiveSession(to: target) }))
             }
         }
         // Dynamic: custom shell commands from keymap.conf (run via the palette; built-in chord dispatch
@@ -96,7 +109,7 @@ extension AppController {
         if store.soleFocusedWorkspaceID == nil, store.workspaces.count > 1 {
             for ws in store.workspaces {
                 let target = ws.id
-                items.append((row: LinuxPaletteRow(title: "Focus Workspace \(ws.name)"), run: { self.focusWorkspace(target) }))
+                items.append((row: LinuxPaletteRow(title: "Focus \(ws.label)"), run: { self.focusWorkspace(target) }))
             }
         }
         return items
@@ -113,10 +126,15 @@ extension AppController {
         case .duplicateCompanion: return { self.newCompanionFromGUI(duplicate: true) }
         case .toggleOverlay: return { _ = self.setSessionOverlayVisibility(nil, window: nil, pane: nil, mode: .toggle) }
         case .attachRemote: return { self.showRemoteAttach() }
+        case .openRemoteWindow: return { self.showRemoteWindow() }
+        case .newRemoteSession: return { self.showNewRemoteSession() }
+        case .detachedSessions: return { self.showDetachedRemoteSessions() }
+        case .convertCompanion: return { self.convertActiveCompanion() }
         case .editFlaggedSessions: return { self.showMembershipEditor(workspaces: false) }
         case .editFocusedWorkspaces: return { self.showMembershipEditor(workspaces: true) }
 
         case .newSession: return { self.newSession() }
+        case .newRootSession: return { self.newRootSession() }
         case .previousWindow: return { _ = self.windowGo(direction: .previous) }
         case .nextWindow: return { _ = self.windowGo(direction: .next) }
         case .newWorkspace: return { self.newWorkspace() }
@@ -154,7 +172,7 @@ extension AppController {
         case .decreaseFontSize: return { self.activeSurface()?.performBindingAction(FontBindingAction.decrease) }
         case .resetFontSize: return { self.activeSurface()?.performBindingAction(FontBindingAction.reset) }
         case .selectTheme: return { self.showThemePicker() }
-        case .deleteWorkspace: return { if let id = self.store.currentWorkspaceID { self.store.removeWorkspace(id); self.reconcile() } }
+        case .deleteWorkspace: return { if let id = self.store.currentWorkspaceID { self.removeWorkspaceRespectingHost(id); self.reconcile() } }
         case .toggleFlaggedView: return { self.toggleFlaggedView() }
         case .focusLeftPane: return { self.focusPane(left: true) }
         case .focusRightPane: return { self.focusPane(left: false) }

@@ -62,6 +62,14 @@ attached to it:
 agtermctl zmx kill --target 3f2a --pane left --force
 ```
 
+On macOS, to move every live session created before the session host under it, so a tool's microphone permission
+stops being asked per version, reset them. agterm quits and reopens itself right after the reply, so run
+this from outside the sessions it affects, or expect the calling shell to end:
+
+```bash
+agtermctl zmx reset --force
+```
+
 ## Attach a session running on another host
 
 List what the other machine offers across every open window, then open one here by its ID. The far side
@@ -72,6 +80,8 @@ the same of this app, which is the form the remote call runs over there:
 ```bash
 agtermctl zmx tree studio.local
 agtermctl zmx attach studio.local 7c1e4a02-...
+# Place it in a specific open local window.
+agtermctl zmx attach studio.local 7c1e4a02-... --window "$window_id"
 ```
 
 To let the user choose, pipe the listing through the picker:
@@ -79,9 +89,26 @@ To let the user choose, pipe the listing through the picker:
 ```bash
 s=$(agtermctl zmx tree studio.local --json |
   jq '[.result.remote.sessions[] | {id, label: .name,
-        subtitle: (.windowName + "/" + .workspaceName + "  " + .cwd)}]' |
+        subtitle: (.windowName + (if .workspaceRoot then "" else "/" + .workspaceName end) + "  " + .cwd)}]' |
   agtermctl pick --prompt "Attach which session?" | jq -r '.id // empty')
 [ -n "$s" ] && agtermctl zmx attach studio.local "$s"
+```
+
+To bring every session without a parent of the other Mac over at once, each into a local workspace named
+like its workspace there, and one among its top-level sessions among the top-level sessions here:
+
+```bash
+agtermctl zmx tree studio.local --json |
+  jq -c '.result.remote.sessions[] | select(.parent == null) | {id, ws: .workspaceName, root: (.workspaceRoot == true)}' |
+  while read -r row; do
+    id=$(jq -r .id <<<"$row")
+    if [ "$(jq -r .root <<<"$row")" = true ]; then
+      agtermctl zmx attach studio.local "$id" --companions --workspace root
+    else
+      agtermctl zmx attach studio.local "$id" --companions \
+        --workspace-name="$(jq -r .ws <<<"$row")" --create-workspace
+    fi
+  done
 ```
 
 The row is marked remote and carries `remoteHost` in the tree. Closing it ends only this side's connection,
@@ -172,7 +199,7 @@ holds the pane the shortcut fired from, so `session type --pane "$AGT_PANE"` typ
 Run a command AS the session's process (closes when it exits, no echoed command line):
 
 ```bash
-agtermctl session new --command "ssh host -p 22"     # a default-PATH binary: argv-split (quotes respected), no shell, no echo
+agtermctl session new --command "ssh host -p 22"     # a default-PATH binary, no echoed command line; wrap a ; or && list in sh -c
 agtermctl session new --command "zsh -lc 'htop'"     # Homebrew/non-default binary: --command has the app's GUI PATH, so wrap in a login shell (or use an absolute path); bare "htop" exits 127
 agtermctl session new --command "zsh -lc 'make test'" --wait   # HOLD the row open after the command exits (press any key to close) so its final output stays readable; --wait needs --command
 ```
@@ -203,8 +230,10 @@ agtermctl session new --cwd "$HOME/project" --no-select
 `session duplicate` creates a fresh session — a plain login shell — in the SAME workspace as the target,
 directly AFTER it, rooted at the target's focused-pane cwd, then selects + focuses it and prints the new
 id. ONLY the directory carries over: no custom name, `--command`, split, scratch, status, flag, font size,
-or background. It is `session new --cwd <source cwd> --after <source>` in one atomic round-trip, and the
-control half of the sidebar row's **Duplicate Session** context-menu item.
+or background. It is `session new --cwd <source cwd> --after <source>` in one atomic round-trip, except
+that a remote source's cwd goes through the local rule first (an existing local directory is kept,
+anything else becomes home), and the control half of the sidebar row's **Duplicate Session**
+context-menu item.
 
 ```bash
 agtermctl session duplicate                                    # a second shell beside the current session, same cwd
@@ -216,7 +245,8 @@ Read it back off `tree` — there is no new tree field: the duplicate's node app
 source, carrying the source's focused-pane cwd. That equals the source node's `tree.cwd` for a non-split
 session (and a split focused on its primary pane); for a split focused off its primary the source node's
 `tree.cwd` reports the primary while the duplicate carries the focused pane's directory, so compare against
-the pane you duplicated from.
+the pane you duplicated from; for a remote source the duplicate carries that cwd after the local rule, so
+it can read as home.
 
 ## Build a small layout
 
@@ -491,11 +521,11 @@ and read it back — the twins of `session type`/`session text`, but always the 
 terminal (no `--target`/`--pane`).
 
 ```bash
-agtermctl quick show                                 # drop the overlay over whatever is active
-agtermctl quick type 'ls -la'$'\n'                   # inject keystrokes (\n runs it)
-echo "some payload" | agtermctl quick type --stdin   # pipe stdin in (e.g. a paste helper)
-agtermctl quick text --all                           # read its screen + scrollback back
-agtermctl tree | jq .quickVisible                    # is it open right now?
+agtermctl quick show                                    # drop the overlay over whatever is active
+agtermctl quick type 'ls -la'$'\n'                      # inject keystrokes (\n runs it)
+echo "some payload" | agtermctl quick type --stdin      # pipe stdin in (e.g. a paste helper)
+agtermctl quick text --all                              # read its screen + scrollback back
+agtermctl tree --json | jq '.result.tree.quickVisible'  # is it open right now?
 ```
 
 ## Flag a working set and view just the flagged sessions
@@ -521,7 +551,7 @@ agtermctl session flag clear                              # unflag everything in
 
 An orchestrator relaying a session's output elsewhere (Telegram, another agent) fires `notify` to signal
 "your turn", which raises the session's red unseen badge. Nothing normally clears that badge except
-visiting the session — which pulls the selection to it. `session seen` clears it in place, so the badge
+typing in the session (as Settings ▸ Notifications ▸ Badge reset allows) or visiting it, which pulls the selection to it. `session seen` clears it in place, so the badge
 stays a real attention signal on the sessions a human tends while the driven ones stay clean.
 
 ```bash
@@ -655,6 +685,15 @@ buf=$(agtermctl session copy --target "$other" --json | jq -r '.result.text')
 ```bash
 printf 'deploy staging' | pbcopy
 agtermctl session paste --target "$other"   # lands at the prompt, not submitted
+```
+
+`--pane` picks which pane it lands in, so multi-line text can reach a split or the scratch terminal
+without `session type` submitting it line by line:
+
+```bash
+pbcopy < notes.md
+agtermctl session paste --pane right --target "$other"
+agtermctl session text --pane right --target "$other" --json | jq -r '.result.text' | tail -3
 ```
 
 ## Read a session's buffer as text
@@ -793,9 +832,11 @@ Without `--pane` the status is treated as coming from the main (`left`) pane, so
 can be wiped by typing in the main pane and the reveal lands on the wrong surface.
 
 The tag also protects a block from the OTHER pane's agent: while the session is `blocked`, a status from a
-different pane that is not itself `blocked` is refused with `blocked status owned by pane <pane>`,
-so an agent reporting `active` after every tool call cannot erase its neighbour's request for input. With
-an agent in each pane, tag both or the second one's ordinary work looks like it comes from the first.
+different pane that is not itself `blocked` leaves the block shown, so an agent reporting `active` after every
+tool call cannot erase its neighbour's request for input. It keeps the row active while either pane works,
+too: one agent finishing leaves the row on the other's work, and `tree`'s `activePanes` says which panes are
+still working. With an agent in each pane, tag both or the second one's ordinary work looks like it comes
+from the first.
 
 ```bash
 # an agent working in the split pane; $AGT_PANE is set in a custom keymap command, else name it
@@ -989,6 +1030,30 @@ agtermctl pick cancel "$pick_id" --window "$AGTERM_WINDOW_ID"
 Add `--follow` to raise a background target window when the picker opens. Without it, the picker waits in
 that window without stealing focus.
 
+## Require a yes/no answer in a cleanup hook
+
+A shell cleanup hook can require approval before removing `./build`. This example runs inside
+agterm and requires `jq`. Only an `answered` result with id `yes` reaches the removal:
+
+```bash
+#!/usr/bin/env bash
+answer=$(agtermctl ask "Remove ./build?" \
+  --message "Delete $PWD/build." \
+  --button yes=Delete --button no=Keep --default no --destructive yes \
+  --window "${AGTERM_WINDOW_ID:?run this hook inside agterm}" --follow \
+  --socket "${AGTERM_SOCKET:?run this hook inside agterm}") || exit 1
+
+printf '%s\n' "$answer" |
+  jq -e '.result == "answered" and .id == "yes"' >/dev/null || exit 1
+rm -rf -- ./build
+```
+
+Choosing Keep returns an answer with exit 0, so the id check is required. Esc and Command-W return
+`escaped` with exit 3; cancellation returns `cancelled` with exit 2. Both stop the hook.
+`ask` leaves the hook's stdin untouched. Omit `--target` to keep the question centered over its window's terminal area
+even when the hook's session is not selected. The default `--style terminal` uses the terminal theme;
+add `--style gui` for the picker's material appearance and native buttons. The hook's behavior is the same.
+
 ## Say what you are doing while the user waits
 
 `session hud` posts a passive panel over a session. The session keeps focus and stays typable under it, so
@@ -1018,8 +1083,9 @@ The stable pane ID wins when it resolves. `--pane` is the fallback for older or 
 pane supplies the size, 80% cap, anchor, and 10% edge margin; `--sticky` drops the margin and, off center,
 lifts the WIDTH cap to 100. A hidden pane keeps its HUD and shows it again
 when restored; closing the pane closes its HUD.
+
 `session hud update` repaints in place, no re-spawn and no blink, and it replaces the whole spec: `--detail`,
-the spinner and `--text-color` are dropped unless repeated. `--spinner-style bar|braille|circle|blocks|dot` picks the look and
+the spinner, `--text-color`, `--pane`, and `--pane-id` are dropped unless repeated. `--spinner-style bar|braille|circle|blocks|dot` picks the look and
 turns the spinner on by itself (`dot` blinks instead of animating, for a panel up for minutes), and an
 update may switch style mid-flight; `--spinner-style none` stops it, which is also what a read-back's
 `none` echoes back to. `--position` anchors the panel to any of the nine
@@ -1076,6 +1142,7 @@ file is read once per command; nothing watches it, so push each change with an `
 ```bash
 agtermctl session go --to next            # step selection to the next session
 agtermctl session go --to next-attention  # jump to the next blocked/completed session (plus active when enabled)
+agtermctl session go --to 3               # select the third session in sidebar order
 agtermctl workspace go --to next          # step a whole workspace, landing on its first session
 agtermctl workspace go --to prev          # wraps at both ends; no --target, it is relative
 w=$(agtermctl window new "scratch" --json | jq -r '.result.id')
@@ -1087,6 +1154,7 @@ agtermctl window zoom "$w"                 # maximize-to-screen toggle (call aga
 agtermctl window fullscreen "$w"           # native macOS full screen toggle (⌃⌘F / green button)
 agtermctl window minimize "$w" on          # park it in the Dock (off restores, toggle flips)
 agtermctl window select "$w"               # raise it, un-minimizing if it was parked
+agtermctl window go --to next              # raise the next OPEN window, wrapping (next|prev)
 ```
 
 `window new` returns only once the window is really on screen, so the `window resize` above works on the

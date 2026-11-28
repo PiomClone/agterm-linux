@@ -52,7 +52,7 @@ extension AppController {
 
     func newSession(in workspaceID: UUID) {
         noteUserActivity()
-        guard store.addSession(toWorkspace: workspaceID, cwd: newSessionCwd(), at: newSessionIndex(in: workspaceID)) != nil else { return }
+        createSessionFromGUI(in: workspaceID)
         reconcile()
     }
 
@@ -88,7 +88,7 @@ extension AppController {
     func applySidebarFontSize() {
         guard let display = gdk_display_get_default() else { return }
         let settings = linuxSettingsStore().load()
-        let css = LinuxSidebarPolicy.sidebarCSS(fontSize: settings.sidebarFontSize)
+        let css = LinuxSidebarPolicy.sidebarCSS(fontSize: settings.sidebarFontSize, density: settings.effectiveSidebarDensity)
         if Self.sidebarFontProvider == nil {
             let provider = OpaquePointer(gtk_css_provider_new())
             Self.sidebarFontProvider = provider
@@ -203,6 +203,7 @@ extension AppController {
             gtk_widget_set_margin_start(W(row), 4)
             if let button = op(gtk_button_new_from_icon_name(Self.disclosureIconName(expanded: section.expanded))) {
                 disc = button
+                gtk_widget_set_visible(W(button), content.chevronVisible ? 1 : 0)
                 gtk_button_set_has_frame(BUTTON(button), 0)
                 gtk_widget_set_focus_on_click(W(button), 0)
                 gtk_widget_add_css_class(W(button), "flat")
@@ -211,7 +212,6 @@ extension AppController {
                 gtk_box_append(cast(row), W(button))
             }
             icon = op(gtk_image_new_from_icon_name("agterm-grid-symbolic"))
-            if let icon { gtk_widget_set_visible(W(icon), content.iconVisible ? 1 : 0) }
             applyWorkspaceFocusMembership(icon, member: content.focusMember)
             gtk_box_append(cast(row), W(icon))
             if let name = makeNameWidget(id: wsID, text: content.name, isWorkspace: true) {
@@ -256,6 +256,7 @@ extension AppController {
             gtk_box_append(cast(wrapper), W(row))
         } else if let label = op(gtk_label_new("Flagged")) {
             header = label
+            if case .workspace = section.key { gtk_widget_set_visible(W(label), 0) }
             gtk_label_set_xalign(label, 0)
             gtk_widget_add_css_class(W(label), "heading")
             gtk_widget_set_margin_top(W(label), 8)
@@ -265,7 +266,7 @@ extension AppController {
 
         guard let header, let listBox = op(gtk_list_box_new()) else { return nil }
         gtk_widget_add_css_class(W(listBox), "navigation-sidebar")
-        if case .workspace = section.key { gtk_widget_set_margin_start(W(listBox), 14) }
+        if section.header != nil { gtk_widget_set_margin_start(W(listBox), linuxSettingsStore().load().effectiveSidebarDensity == .compact ? 8 : 14) }
         // Selection mode NONE: the custom shift/ctrl logic owns selection (painted through the
         // `agterm-selected` class), which lets the session-row click gesture run WITHOUT claiming
         // the sequence — see agterm-linux/docs/sidebar.md (no claiming click gesture).
@@ -285,6 +286,7 @@ extension AppController {
             applySidebarTint(content.tint, icon: icon, name: nameWidget)
         }
         widgets.applied = section.header
+        if let icon, let content = section.header { gtk_widget_set_visible(W(icon), content.iconVisible ? 1 : 0) }
         sidebarRuntime.sections[section.key] = widgets
         return widgets
     }
@@ -346,8 +348,8 @@ extension AppController {
             ? op(gtk_label_new(content.name))
             : makeNameWidget(id: id, text: content.name, isWorkspace: false) else { return nil }
         gtk_widget_set_hexpand(W(widget), 1)
-        gtk_widget_set_margin_top(W(widget), 4)
-        gtk_widget_set_margin_bottom(W(widget), 4)
+        gtk_widget_set_margin_top(W(widget), linuxSettingsStore().load().effectiveSidebarDensity == .compact ? 1 : 4)
+        gtk_widget_set_margin_bottom(W(widget), linuxSettingsStore().load().effectiveSidebarDensity == .compact ? 1 : 4)
         gtk_widget_set_margin_start(W(widget), 4)
         if breadcrumb {
             gtk_label_set_xalign(widget, 0)
@@ -361,15 +363,15 @@ extension AppController {
 
     func makeRow(_ id: UUID, content: SidebarSnapshot.RowContent) -> OpaquePointer? {
         guard let row = op(gtk_list_box_row_new()), let box = op(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6)),
+              let body = op(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0)), let info = op(gtk_label_new(nil)),
               let lead = op(gtk_image_new_from_icon_name(content.leadIconName)),
               let name = makeSessionNameWidget(id, content: content),
-              let glyph = op(gtk_label_new(nil)), let star = op(gtk_image_new_from_icon_name("starred-symbolic")),
+              let glyph = Self.makeEmptyStatusGlyph(), let star = op(gtk_image_new_from_icon_name("starred-symbolic")),
               let badge = op(gtk_label_new(nil)) else { return nil }
         "session-row".withCString { gtk_widget_set_name(W(row), $0) }
         gtk_widget_add_css_class(W(box), "agterm-session-row-content")
         gtk_widget_set_margin_start(W(lead), 6)
         if let notice = content.notice { notice.withCString { gtk_widget_set_tooltip_text(W(lead), $0) } }
-        gtk_widget_set_visible(W(lead), content.iconVisible ? 1 : 0)
         gtk_box_append(cast(box), W(lead))
         gtk_box_append(cast(box), W(name))
         Self.applyStatusGlyph(content.glyph, blink: content.blink,
@@ -379,30 +381,29 @@ extension AppController {
         gtk_box_append(cast(box), W(star))
         Self.applyRowBadge(content.badge, to: badge)
         gtk_box_append(cast(box), W(badge))
-
-        let container = op(gtk_box_new(GTK_ORIENTATION_VERTICAL, 0))
-        gtk_box_append(cast(container), W(box))
-
-        let infoLabel = op(gtk_label_new(nil))
-        if let infoLabel {
-            gtk_widget_set_halign(W(infoLabel), GTK_ALIGN_START)
-            gtk_label_set_xalign(infoLabel, 0)
-            gtk_label_set_ellipsize(infoLabel, PANGO_ELLIPSIZE_END)
-            gtk_widget_set_margin_start(W(infoLabel), 26)
-            gtk_widget_set_margin_bottom(W(infoLabel), 2)
-            gtk_widget_add_css_class(W(infoLabel), "caption")
-            Self.applySessionInfoMarkup(content.infoSpans, to: infoLabel)
-            gtk_box_append(cast(container), W(infoLabel))
-        }
-
         let widgets = SessionRowWidgets(row: row, box: box, lead: lead, name: name,
                                         glyph: glyph, star: star, badge: badge)
-        widgets.infoLabel = infoLabel
+        widgets.info = info
+        gtk_widget_add_css_class(W(body), "agterm-session-row-body")
+        gtk_widget_add_css_class(W(info), "agterm-session-info")
+        gtk_label_set_xalign(info, 0)
+        gtk_label_set_single_line_mode(info, 1)
+        gtk_label_set_ellipsize(info, PANGO_ELLIPSIZE_END)
+        gtk_widget_set_hexpand(W(info), 1)
+        gtk_widget_set_margin_end(W(info), 6)
+        gtk_box_append(cast(body), W(box))
+        gtk_box_append(cast(body), W(info))
+        gtk_widget_set_visible(W(lead), content.iconVisible ? 1 : 0)
+        if !content.iconVisible, let notice = content.notice { gtk_widget_set_tooltip_text(W(name), notice) }
+        applySessionInfo(widgets, content: content)
         installCompanionRowWidgets(id, widgets: widgets, content: content)
         widgets.applied = content
         sidebarRuntime.rows[id] = widgets
         rowSession[row] = id
-        gtk_list_box_row_set_child(GLBR(row), W(container))
+        // Keep the trailing inset inside the content box as CSS `padding-right` (installAppCSS),
+        // rather than shrinking the row that paints the rounded selection background. This mirrors
+        // the leading icon's margin_start on the left.
+        gtk_list_box_row_set_child(GLBR(row), W(body))
         // Rows are PASSIVE: under GTK_SELECTION_NONE the list box's built-in click gesture would
         // still move keyboard focus to a selectable/activatable row on release — after showActive()
         // already gave the terminal focus on press — sending subsequent typing into the sidebar.
@@ -511,10 +512,11 @@ extension AppController {
             syncSidebar(preferMoving: Set(move.ids))
             return
         }
+        let ids = LinuxSidebarPolicy.draggedSessionBlock(source: source, selection: store.sidebarSelectionIDs)
+        if handleCompanionDrop(ids, onto: target, y: y, targetHeight: targetHeight) { return }
         guard let tgt = store.sessionLocation(ofSession: target) else { return }
         let dropTarget = SidebarDrop.SessionDropTarget.sessionRow(workspace: tgt.workspace, sessionIndex: tgt.index, sessionCount: tgt.count)
         let slot = LinuxSidebarPolicy.dropInsertionSlot(targetIndex: tgt.index, y: y, height: targetHeight)
-        let ids = LinuxSidebarPolicy.draggedSessionBlock(source: source, selection: store.sidebarSelectionIDs)
         let sources = ids.compactMap { id -> SidebarDrop.SessionSource? in
             guard let location = store.sessionLocation(ofSession: id) else { return nil }
             return SidebarDrop.SessionSource(workspace: location.workspace, index: location.index)
@@ -522,7 +524,7 @@ extension AppController {
         guard let resolution = SidebarDrop.resolveSessions(sources: sources, target: dropTarget,
                                                            childIndex: slot) else { return }
         guard store.canMoveSessions(ids, toWorkspace: resolution.workspace, at: resolution.destination) else { return }
-        store.moveSessions(ids, toWorkspace: resolution.workspace, at: resolution.destination)
+        moveSessionsRespectingHost(ids, toWorkspace: resolution.workspace, at: resolution.destination)
         // The dragged block breaks the planner's LIS ties: without the hint an equally minimal plan
         // may move the rows the block passed over instead of the rows the user dragged.
         reconcile(preferMoving: Set(ids))
@@ -612,17 +614,22 @@ extension AppController {
     /// B on D's top half must be a no-op, not a hop over the hidden C).
     func handleWorkspaceDrop(source: UUID, onto target: UUID, y: Double, targetHeight: Double) {
         guard source != target,
-              let s = store.workspaces.firstIndex(where: { $0.id == source }) else { return }
-        let visible = store.visibleWorkspaces
+              let s = store.namedWorkspaces.firstIndex(where: { $0.id == source }) else { return }
+        let visible = store.visibleWorkspaces.filter { !$0.isRoot }
         guard let targetVisibleIndex = visible.firstIndex(where: { $0.id == target }) else { return }
         let visibleIndices = visible.compactMap { workspace in
-            store.workspaces.firstIndex(where: { $0.id == workspace.id })
+            store.namedWorkspaces.firstIndex(where: { $0.id == workspace.id })
         }
         let childIndex = LinuxSidebarPolicy.workspaceDropChildIndex(
             targetVisibleIndex: targetVisibleIndex, visibleIndices: visibleIndices,
             y: y, height: targetHeight)
-        guard let res = SidebarDrop.resolveWorkspace(sourceIndex: s, count: store.workspaces.count,
+        guard let res = SidebarDrop.resolveWorkspace(sourceIndex: s, count: store.namedWorkspaces.count,
                                                      childIndex: childIndex) else { return }
+        if LinuxRemoteCatalogs.windows[windowID] != nil {
+            guard let step = RemoteOperation.workspaceStep(from: s, to: res.destination, count: store.namedWorkspaces.count) else { return }
+            _ = sendRemoteGUI(ControlRequest(cmd: .workspaceMove, target: source.uuidString, args: ControlArgs(to: step)))
+            return
+        }
         store.moveWorkspace(source, at: res.destination)
         syncSidebar(preferMoving: [source])
     }
@@ -633,6 +640,10 @@ extension AppController {
         guard store.session(withID: session) != nil,
               let target = store.workspaces.first(where: { $0.id == workspace }) else { return }
         let ids = LinuxSidebarPolicy.draggedSessionBlock(source: session, selection: store.sidebarSelectionIDs)
+        if ids.count == 1, store.session(withID: session)?.parentID != nil {
+            _ = promoteCompanionRespectingHost(session, placement: .workspace(workspace.uuidString))
+            return
+        }
         let sources = ids.compactMap { id -> SidebarDrop.SessionSource? in
             guard let location = store.sessionLocation(ofSession: id) else { return nil }
             return SidebarDrop.SessionSource(workspace: location.workspace, index: location.index)
@@ -642,7 +653,7 @@ extension AppController {
             target: .workspaceRow(id: workspace, sessionCount: target.sessions.count),
             childIndex: SidebarDrop.onItemIndex) else { return }
         guard store.canMoveSessions(ids, toWorkspace: resolution.workspace, at: resolution.destination) else { return }
-        store.moveSessions(ids, toWorkspace: resolution.workspace, at: resolution.destination)
+        moveSessionsRespectingHost(ids, toWorkspace: resolution.workspace, at: resolution.destination)
         reconcile(preferMoving: Set(ids))
     }
 

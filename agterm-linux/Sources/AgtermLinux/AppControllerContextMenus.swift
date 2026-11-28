@@ -9,6 +9,7 @@ extension AppController {
     @discardableResult
     func duplicateSession(_ id: UUID) -> Session? {
         noteUserActivity()
+        if sendRemoteGUI(ControlRequest(cmd: .sessionDuplicate, target: id.uuidString)) { return nil }
         guard let duplicate = store.duplicateSession(id) else { return nil }
         reconcile()
         return duplicate
@@ -73,11 +74,12 @@ extension AppController {
                              unsafeBitCast(onCtxClearStatus as @convention(c) (OpaquePointer?, gpointer?) -> Void, to: GCallback.self))
         }
         if targets.count == 1 {
-            addContextButton(box, "Focus Workspace",
+            addContextButton(box, store.workspace(forSession: sid)?.isRoot == true ? "Focus Top-Level Sessions" : "Focus Workspace",
                              unsafeBitCast(onCtxFocus as @convention(c) (OpaquePointer?, gpointer?) -> Void, to: GCallback.self))
         }
-        for ws in store.workspaces where targets.contains(where: { store.workspace(forSession: $0)?.id != ws.id }) {
-                if let btn = op(gtk_button_new_with_label("Move to \(ws.name)")) {
+        for ws in store.displayWorkspaces where targets.contains(where: { store.workspace(forSession: $0)?.id != ws.id })
+            || (targets.count == 1 && sessions.first?.parentID != nil) {
+                if let btn = op(gtk_button_new_with_label("Move to \(ws.label)")) {
                     gtk_button_set_has_frame(BUTTON(btn), 0)
                     gtk_widget_set_halign(W(btn), GTK_ALIGN_FILL)
                     contextMoveTargets[btn] = ws.id
@@ -87,6 +89,14 @@ extension AppController {
         }
         addContextButton(box, targets.count > 1 ? "Close \(targets.count) Sessions" : "Close Session",
                          unsafeBitCast(onCtxClose as @convention(c) (OpaquePointer?, gpointer?) -> Void, to: GCallback.self))
+        if sessions.contains(where: { AttachedOrigin($0) != nil }) {
+            appendSidebarAction(to: box, title: "Terminate on Origin") { [weak self] in
+                guard let self else { return }
+                dismissContextMenu()
+                _ = sendRemoteGUI(ControlRequest(cmd: .sessionTerminate, target: sid.uuidString,
+                    args: ControlArgs(targets: targets.map(\.uuidString), undoable: true)))
+            }
+        }
         gtk_popover_set_child(POPOVER(popover), W(box))
         popupPopover(popover, keepingCapture: heldSearchEntry)
     }
@@ -146,7 +156,7 @@ extension AppController {
         guard let data, let ws = contextMoveTargets[OpaquePointer(data)], let id = contextMenuSession else { return }
         let targets = store.sidebarSelectionTargets(forContextSession: id)
         dismissContextMenu()
-        store.moveSessions(targets, toWorkspace: ws)
+        moveSessionsRespectingHost(targets, toWorkspace: ws)
         reconcile()
     }
 
@@ -155,7 +165,7 @@ extension AppController {
         let targets = store.sidebarSelectionTargets(forContextSession: id)
         let allFlagged = targets.compactMap { store.session(withID: $0) }.allSatisfy(\.flagged)
         dismissContextMenu()
-        store.setFlag(!allFlagged, forSessions: targets)
+        setFlagsFromGUI(targets, on: !allFlagged)
         syncSidebar()
     }
 
@@ -207,11 +217,18 @@ extension AppController {
         addContextButton(box, store.focusedWorkspaceIDs.contains(wsID) ? "Remove from Focus" : "Add to Focus",
                          unsafeBitCast(onCtxWorkspaceFocusMembership as @convention(c)
                             (OpaquePointer?, gpointer?) -> Void, to: GCallback.self))
+        let expanded = isWorkspaceEffectivelyExpanded(wsID)
+        appendSidebarAction(to: box, title: expanded ? "Collapse Workspace" : "Expand Workspace") { [weak self] in
+            self?.dismissContextMenu()
+            _ = self?.setWorkspaceExpansion(wsID.uuidString, window: nil, expanded: !expanded)
+        }
         appendTintMenu(to: box, workspaceID: wsID)
         let allFlagged = store.workspaces.first { $0.id == wsID }?.sessions.allSatisfy(\.flagged) == true
         appendSidebarAction(to: box, title: allFlagged ? "Unflag All Sessions" : "Flag All Sessions") { [weak self] in
             guard let self else { return }
             self.dismissContextMenu()
+            if self.sendRemoteGUI(ControlRequest(cmd: .workspaceFlag, target: wsID.uuidString,
+                                                 args: ControlArgs(mode: allFlagged ? "off" : "on"))) { return }
             _ = self.setWorkspaceFlag(wsID.uuidString, window: nil, mode: allFlagged ? .off : .on)
         }
         addContextButton(box, "Rename", unsafeBitCast(onCtxWorkspaceRename as @convention(c) (OpaquePointer?, gpointer?) -> Void, to: GCallback.self))
@@ -270,7 +287,7 @@ extension AppController {
     func confirmWorkspaceDelete(_ response: String) {
         defer { pendingDeleteWorkspace = nil }
         guard response == "delete", let id = pendingDeleteWorkspace, store.canRemoveWorkspace else { return }
-        store.removeWorkspace(id)
+        removeWorkspaceRespectingHost(id)
         reconcile()
     }
 
@@ -330,7 +347,7 @@ extension AppController {
         guard let id = contextMenuSession else { return }
         let targets = store.sidebarSelectionTargets(forContextSession: id)
         dismissContextMenu()
-        for target in targets { store.setAgentIndicator(AgentIndicator(), forSession: target) }
+        for target in targets { store.clearStatus(target) }
         syncSidebar()
     }
 
@@ -342,6 +359,8 @@ extension AppController {
             requestCloseSession(id, closingCoversFirst: false)
             return
         }
+        if sendRemoteGUI(ControlRequest(cmd: .sessionClose, target: targets.first?.uuidString,
+                                       args: ControlArgs(targets: targets.map(\.uuidString), undoable: true))) { return }
         if linuxSettingsStore().load().closeGraceUndoEnabled ?? true {
             if store.softCloseSessions(targets) { reconcileSoftClose() }
         } else {

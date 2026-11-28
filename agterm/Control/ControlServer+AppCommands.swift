@@ -63,6 +63,19 @@ extension ControlServer {
         return ControlResponse(ok: true, result: ControlResult(text: want.rawValue))
     }
 
+    /// Set every window's sidebar row spacing. App-wide like `setFlaggedViewLayout`, through the same
+    /// `SettingsModel` setter the Settings picker uses; echoes the resulting density.
+    func setSidebarDensity(_ mode: ControlSidebarDensityMode) -> ControlResponse {
+        let want: SidebarDensity
+        switch mode {
+        case .standard: want = .standard
+        case .compact: want = .compact
+        case .toggle: want = settingsModel.settings.effectiveSidebarDensity == .compact ? .standard : .compact
+        }
+        settingsModel.setSidebarDensity(want)
+        return ControlResponse(ok: true, result: ControlResult(text: want.rawValue))
+    }
+
     /// Expand every workspace in a window's sidebar tree; `--window` picks the OPEN target, default frontmost.
     /// Idempotent, and a graceful no-op under the flat flagged list (no workspace rows); a closed or absent
     /// window errors.
@@ -161,8 +174,12 @@ extension ControlServer {
     /// open, which is what makes it usable as a preflight from a keymap-launched script — those inherit the
     /// app's launchd environment and so carry no `TERM_PROGRAM_VERSION`.
     func appIdentity() -> ControlResponse {
-        ControlResponse(ok: true, result: ControlResult(app: identity,
-                                                        installed: AppIdentity.installed(bundleURL: bundleURL)))
+        ControlResponse(ok: true, result: ControlResult(app: identity, installed: AppIdentity.installed(bundleURL: bundleURL),
+                                                        macCatalog: macCatalogVersions, updates: UpdateController.shared.status))
+    }
+
+    func checkForUpdates() async -> ControlResponse {
+        await UpdateController.shared.checkFromControl()
     }
 
     /// Every menu-bar item carrying a key equivalent, in the same kitty syntax the keymap uses so a caller can

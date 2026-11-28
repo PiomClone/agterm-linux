@@ -28,6 +28,9 @@ for product in "$BIN" "$CTL"; do
 done
 "$PYTHON" -c 'import gi; gi.require_version("Atspi", "2.0"); from gi.repository import Atspi'
 "$PYTHON" "$ROOT/agterm-linux/tests/check_svg_icons.py" "$ROOT/agterm-linux/Resources/icons"
+"$PYTHON" "$ROOT/agterm-linux/tests/gl_teardown_analyze_test.py"
+"$PYTHON" "$ROOT/agterm-linux/tests/gl_teardown_paths_test.py"
+"$PYTHON" "$ROOT/agterm-linux/tests/gl_teardown_exit_test.py"
 
 mkdir -p "$ARTIFACT_DIR" "$RUN_ROOT/home" "$RUN_ROOT/state" "$RUN_ROOT/runtime" "$RUN_ROOT/tmp"
 chmod 0700 "$RUN_ROOT/runtime"
@@ -65,6 +68,7 @@ if [[ -z "${AGTERM_RESOURCE_ROOT:-}" ]]; then
   # Integration installers stage and customize bundled resources. Real copies keep those writes inside
   # this disposable root instead of following a fixture symlink back into the checkout.
   cp -R "$ROOT/agterm/Resources/agent-status" "$resource_root/agent-status"
+  cp -R "$ROOT/agterm/Resources/markdown" "$resource_root/markdown"
   cp -R "$ROOT/plugins/agterm/skills/agterm" "$resource_root/agent-skill"
   export AGTERM_RESOURCE_ROOT="$resource_root"
 fi
@@ -238,6 +242,10 @@ fail_on_log_pattern -E 'Unrecognized value .*Try GDK_(DISABLE|DEBUG)=help' \
 # scoped to its own stderr window, where a library assertion cannot be mistaken for the app's.
 fail_on_log_pattern -F "assertion 'GTK_IS_WIDGET (widget)' failed" \
   "GTK typecheck assertion on a finalized widget; see $APP_LOG"
+
+# Applying a saved split ratio before its GtkPaned has a current allocation leaves the terminal blank.
+fail_on_log_pattern -F "Trying to snapshot GtkPaned" \
+  "GtkPaned was snapshotted without a current allocation; see $APP_LOG"
 
 # GtkSearchEntry is not a GtkEntry. The wrong setter silently drops picker prompts after this critical.
 fail_on_log_pattern -F "gtk_entry_set_placeholder_text: assertion 'GTK_IS_ENTRY (entry)' failed" \

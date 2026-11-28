@@ -51,28 +51,26 @@ public enum HudMarkdown {
     #if canImport(Darwin)
     /// lines parses `source` as standard markdown. Blocks are separated by one blank row, except blocks
     /// sharing a list, since the parser does not say whether a list was tight or loose.
+    /// Off Darwin the source comes back as plain lines: only a presenting Mac draws a HUD, and it lays the
+    /// message out from the spec itself, so nothing measured from these may be published as the panel's size.
     static func lines(_ source: String) -> [Line] {
         let text = source.precomposedStringWithCanonicalMapping
         #if canImport(Darwin)
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .full,
-                                                               failurePolicy: .returnPartiallyParsedIfPossible)
-        guard let parsed = try? AttributedString(markdown: text, options: options) else {
-            return text.split(separator: "\n", omittingEmptySubsequences: false).map {
-                Line(lead: "", hang: "", runs: [Run(text: sanitized(String($0)), style: [])])
+                                                              failurePolicy: .returnPartiallyParsedIfPossible)
+        if let parsed = try? AttributedString(markdown: text, options: options) {
+            var walker = Walker()
+            for run in parsed.runs {
+                walker.add(Segment(text: String(parsed[run.range].characters),
+                                   inline: run.inlinePresentationIntent ?? [], link: run.link),
+                           block: run.presentationIntent?.components ?? [])
             }
+            return walker.finish()
         }
-        var walker = Walker()
-        for run in parsed.runs {
-            walker.add(Segment(text: String(parsed[run.range].characters),
-                               inline: run.inlinePresentationIntent ?? [], link: run.link),
-                       block: run.presentationIntent?.components ?? [])
-        }
-        return walker.finish()
-        #else
+        #endif
         return text.split(separator: "\n", omittingEmptySubsequences: false).map {
             Line(lead: "", hang: "", runs: [Run(text: sanitized(String($0)), style: [])])
         }
-        #endif
     }
     #endif
 
@@ -531,56 +529,3 @@ extension HudMarkdown {
         prefix.isEmpty ? runs : [Run(text: prefix, style: [])] + runs
     }
 }
-
-#if !canImport(Darwin)
-public struct InlinePresentationIntent: OptionSet, Sendable, Hashable {
-    public let rawValue: UInt
-    public init(rawValue: UInt) { self.rawValue = rawValue }
-    public static let stronglyEmphasized = InlinePresentationIntent(rawValue: 1 << 0)
-    public static let emphasized = InlinePresentationIntent(rawValue: 1 << 1)
-    public static let strikethrough = InlinePresentationIntent(rawValue: 1 << 2)
-    public static let code = InlinePresentationIntent(rawValue: 1 << 3)
-    public static let lineBreak = InlinePresentationIntent(rawValue: 1 << 4)
-    public static let softBreak = InlinePresentationIntent(rawValue: 1 << 5)
-}
-
-public struct PresentationIntent: Sendable, Hashable {
-    public enum Kind: Sendable, Hashable {
-        case header(level: Int)
-        case paragraph
-        case codeBlock(language: String?)
-        case blockQuote
-        case orderedList(ordinal: Int)
-        case unorderedList
-        case listItem(ordinal: Int)
-        case table(columns: [TableColumn])
-        case tableCell(column: Int)
-        case tableHeaderRow
-        case tableRow(index: Int)
-        case thematicBreak
-    }
-
-    public struct TableColumn: Sendable, Hashable {
-        public enum Alignment: Sendable, Hashable { case left, center, right }
-        public let alignment: Alignment
-        public init(alignment: Alignment = .left) { self.alignment = alignment }
-    }
-
-    public struct IntentType: Sendable, Hashable {
-        public let kind: Kind
-        public let identity: Int
-        public init(kind: Kind, identity: Int = 0) {
-            self.kind = kind
-            self.identity = identity
-        }
-    }
-
-    public var components: [IntentType] = []
-    public init(components: [IntentType] = []) { self.components = components }
-}
-
-extension AttributedString.Runs.Run {
-    public var inlinePresentationIntent: InlinePresentationIntent? { nil }
-    public var presentationIntent: PresentationIntent? { nil }
-}
-#endif

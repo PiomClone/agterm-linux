@@ -159,15 +159,54 @@ struct OverlayCommandsTests {
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--companion"],
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--block"],
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--wait"],
-        ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--navigation"],
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--js"],
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--chromeless"],
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--persistent"],
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--browse"],
         ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--cwd", "/tmp"],
+        ["session", "overlay", "open", "revdiff", "--text", "/tmp/a.go"],
+        ["session", "overlay", "open", "--html", "/tmp/r.html", "--text", "/tmp/a.go"],
+        ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--text", "/tmp/a.go"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--companion"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--block"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--wait"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--navigation"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--js"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--chromeless"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--persistent"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--browse"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--cwd", "/tmp"],
+        ["session", "overlay", "open", "--text", "/tmp/a.go", "--line", "0"],
+        ["session", "overlay", "open", "--line", "3", "--markdown", "/tmp/r.md"],
+        ["session", "overlay", "open", "revdiff", "--line", "3"],
+        ["session", "overlay", "open", "--tail", "10"],
+        ["session", "overlay", "open", "revdiff", "--follow-file"],
+        ["session", "overlay", "open", "--markdown", "/tmp/r.md", "--tail", "10"],
+        ["session", "overlay", "open", "--text", "/tmp/a.log", "--line", "3", "--tail", "10"],
+        ["session", "overlay", "open", "--text", "/tmp/a.log", "--line", "3", "--follow-file"],
+        ["session", "overlay", "open", "--text", "/tmp/a.log", "--tail", "0"],
+        ["session", "overlay", "open", "--text", "/tmp/a.log", "--tail", "100001"],
     ])
     func openRejectsAMissingOrConflictingContent(_ argv: [String]) {
         #expect(rejects(argv))
+    }
+
+    @Test(arguments: [("--html", true), ("--image", false), ("--markdown", false), ("--text", false)])
+    func aShellDescriptorPathIsRefusedWithAHint(flag: String, mentionsBlock: Bool) {
+        do {
+            _ = try Agtermctl.parseAsRoot(["session", "overlay", "open", flag, "/dev/fd/63"])
+            Issue.record("\(flag) /dev/fd/63 was accepted")
+        } catch {
+            let message = Agtermctl.message(for: error)
+            #expect(message.contains("\(flag) /dev/fd/63"))
+            #expect(message.contains("=(...) with --block") == mentionsBlock)
+        }
+    }
+
+    @Test(arguments: ["/dev/fd/x", "/dev/fdx/1", "/tmp/dev/fd/3"])
+    func aPathOnlyResemblingADescriptorIsSent(path: String) throws {
+        let req = try request(["session", "overlay", "open", "--html", path])
+        #expect(req.args?.html == path)
     }
 
     @Test func imageOpenSendsTheResolvedPathAndNoPageFlags() throws {
@@ -179,6 +218,14 @@ struct OverlayCommandsTests {
         #expect(req.args?.cwd == nil)
         #expect(req.args?.sizePercent == nil)
         #expect(req.args?.follow == true)
+    }
+
+    @Test func markdownOpenTakesNavigation() throws {
+        let req = try request(["session", "overlay", "open", "--markdown", "/tmp/r.md", "--navigation"])
+        #expect(req.args?.markdownFile == "/tmp/r.md")
+        #expect(req.args?.navigation == true)
+        #expect(rejects(["session", "overlay", "open", "--markdown", "/tmp/r.md", "--navigation", "--companion"]))
+        #expect(rejects(["session", "overlay", "open", "--markdown", "/tmp/r.md", "--navigation", "--chromeless"]))
     }
 
     @Test func markdownOpenSendsTheResolvedPathInItsOwnField() throws {
@@ -194,6 +241,132 @@ struct OverlayCommandsTests {
         let json = String(decoding: data, as: UTF8.self)
         #expect(json.contains(#""markdownFile":"#))
         #expect(!json.contains(#""markdown":"#))
+    }
+
+    @Test func textOpenSendsTheResolvedPathLiterallyAndItsLine() throws {
+        let req = try request(["session", "overlay", "open", "--text", "src/../src/a.go:12", "--line", "40"])
+        let cwd = FileManager.default.currentDirectoryPath
+        #expect(req.cmd == .sessionOverlayOpen)
+        #expect(req.args?.textFile == URL(fileURLWithPath: cwd).appendingPathComponent("src/a.go:12").standardizedFileURL.path)
+        #expect(req.args?.line == 40)
+        #expect(req.args?.markdownFile == nil)
+        #expect(req.args?.cwd == nil)
+        let bare = try request(["session", "overlay", "open", "--text", "/tmp/notes.txt"])
+        #expect(bare.args?.textFile == "/tmp/notes.txt")
+        #expect(bare.args?.line == nil)
+    }
+
+    @Test func textOpenSendsTheTailAndFollowFile() throws {
+        let req = try request(["session", "overlay", "open", "--text", "/tmp/app.log", "--tail", "200", "--follow-file"])
+        #expect(req.args?.tail == 200)
+        #expect(req.args?.followFile == true)
+        #expect(req.args?.follow == nil)
+        let bare = try request(["session", "overlay", "open", "--text", "/tmp/app.log"])
+        #expect(bare.args?.tail == nil)
+        #expect(bare.args?.followFile == nil)
+    }
+
+    @Test(arguments: ["on", "off", "toggle"])
+    func followSendsItsModePaneAndTarget(_ mode: String) throws {
+        let req = try request(["session", "overlay", "follow", mode, "--pane", "right", "--target", "s"])
+        #expect(req.cmd == .sessionOverlayFollow)
+        #expect(req.target == "s")
+        #expect(req.args?.mode == mode)
+        #expect(req.args?.pane == "right")
+    }
+
+    @Test func followRefusesABadModeOrPane() {
+        #expect(rejects(["session", "overlay", "follow", "maybe"]))
+        #expect(rejects(["session", "overlay", "follow"]))
+        #expect(rejects(["session", "overlay", "follow", "on", "--pane", "scratch"]))
+    }
+
+    @Test(arguments: ["on", "off", "toggle"])
+    func wrapSendsItsModePaneAndTarget(_ mode: String) throws {
+        let req = try request(["session", "overlay", "wrap", mode, "--pane", "right", "--target", "s"])
+        #expect(req.cmd == .sessionOverlayWrap)
+        #expect(req.target == "s")
+        #expect(req.args?.mode == mode)
+        #expect(req.args?.pane == "right")
+    }
+
+    @Test func wrapRefusesABadModeOrPane() {
+        #expect(rejects(["session", "overlay", "wrap", "maybe"]))
+        #expect(rejects(["session", "overlay", "wrap"]))
+        #expect(rejects(["session", "overlay", "wrap", "on", "--pane", "scratch"]))
+    }
+
+    @Test(arguments: ["on", "off", "toggle"])
+    func expandSendsItsModePaneAndTarget(_ mode: String) throws {
+        let req = try request(["session", "overlay", "expand", mode, "--pane", "right", "--target", "s"])
+        #expect(req.cmd == .sessionOverlayExpand)
+        #expect(req.target == "s")
+        #expect(req.args?.mode == mode)
+        #expect(req.args?.pane == "right")
+    }
+
+    @Test func expandRefusesABadModeOrPane() {
+        #expect(rejects(["session", "overlay", "expand", "maybe"]))
+        #expect(rejects(["session", "overlay", "expand"]))
+        #expect(rejects(["session", "overlay", "expand", "on", "--pane", "scratch"]))
+    }
+
+    @Test(arguments: [
+        (["main()"], "main()" as String?, nil as String?),
+        (["--next"], nil as String?, "next" as String?),
+        (["--prev"], nil as String?, "prev" as String?),
+        (["--close"], nil as String?, "close" as String?),
+    ])
+    func searchSendsItsQueryOrStepPaneAndTarget(_ extra: [String], _ text: String?, _ to: String?) throws {
+        let req = try request(["session", "overlay", "search"] + extra + ["--pane", "right", "--target", "s"])
+        #expect(req.cmd == .sessionOverlaySearch)
+        #expect(req.target == "s")
+        #expect(req.args?.text == text)
+        #expect(req.args?.to == to)
+        #expect(req.args?.pane == "right")
+    }
+
+    @Test func searchRefusesAMissingOrMixedRequest() {
+        #expect(rejects(["session", "overlay", "search"]))
+        #expect(rejects(["session", "overlay", "search", ""]))
+        #expect(rejects(["session", "overlay", "search", "a", "--next"]))
+        #expect(rejects(["session", "overlay", "search", "--next", "--prev"]))
+        #expect(rejects(["session", "overlay", "search", "a", "--pane", "scratch"]))
+    }
+
+    @Test(arguments: [("--next", "next"), ("--prev", "prev")])
+    func changesSendsItsStepPaneAndTarget(_ flag: String, _ to: String) throws {
+        let req = try request(["session", "overlay", "changes", flag, "--pane", "right", "--target", "s"])
+        #expect(req.cmd == .sessionOverlayChanges)
+        #expect(req.target == "s")
+        #expect(req.args?.to == to)
+        #expect(req.args?.pane == "right")
+    }
+
+    @Test func changesRefusesAMissingOrDoubleStep() {
+        #expect(rejects(["session", "overlay", "changes"]))
+        #expect(rejects(["session", "overlay", "changes", "--next", "--prev"]))
+        #expect(rejects(["session", "overlay", "changes", "--next", "--pane", "scratch"]))
+    }
+
+    @Test func filesSendsItsTargetPaneAndSession() throws {
+        let req = try request(["session", "overlay", "files", "--go", "src/b.go", "--pane", "right", "--target", "s"])
+        #expect(req.cmd == .sessionOverlayFiles)
+        #expect(req.target == "s")
+        #expect(req.args?.to == "src/b.go")
+        #expect(req.args?.pane == "right")
+    }
+
+    @Test func filesRefusesAMissingOrEmptyTarget() {
+        #expect(rejects(["session", "overlay", "files"]))
+        #expect(rejects(["session", "overlay", "files", "--go", ""]))
+        #expect(rejects(["session", "overlay", "files", "--go", "2", "--pane", "scratch"]))
+    }
+
+    @Test func openHelpTellsFollowFileFromFollow() {
+        let open = Session.Overlay.Open.helpMessage(columns: 400)
+        #expect(open.contains("--follow-file"))
+        #expect(open.contains("Not --follow, which selects the session."))
     }
 
     @Test func submitSendsTheValuePaneAndTarget() throws {
@@ -212,6 +385,41 @@ struct OverlayCommandsTests {
         #expect(req.target == nil)
         #expect(req.args?.page == "P1")
         #expect(rejects(["session", "overlay", "result", "--page", "P1", "--pane", "left"]))
+    }
+
+    @Test func pageSendsThePageSessionCommandWithItsSourceAndFollow() throws {
+        let file = try request(["session", "overlay", "open", "--html", "/tmp/a/./r.html", "--cwd", "/tmp/a/", "--page", "--follow",
+                                "--js", "--background-color", "#102030", "--target", "p1", "--window", "win"])
+        #expect(file == ControlRequest(cmd: .sessionPage, target: "p1", args: ControlArgs(
+            cwd: "/tmp/a", follow: true, window: "win", color: "#102030", html: "/tmp/a/r.html", javascript: true)))
+        let url = try request(["session", "overlay", "open", "--url", "https://example.com/", "--page", "--persistent"])
+        #expect(url.cmd == .sessionPage)
+        #expect(url.target == "active")
+        #expect(url.args?.url == "https://example.com/")
+        #expect(url.args?.persistent == true)
+        #expect(url.args?.follow == nil)
+        #expect(try request(["session", "overlay", "open", "--html", "/tmp/r.html", "--page", "--block"]).cmd == .sessionPage)
+    }
+
+    @Test(arguments: [
+        ["--html", "/tmp/r.html", "--page", "--companion"],
+        ["revdiff", "--page"],
+        ["--image", "/tmp/a.png", "--page"],
+        ["--markdown", "/tmp/r.md", "--page"],
+        ["--text", "/tmp/a.go", "--page"],
+        ["--html", "/tmp/r.html", "--page", "--pane", "right"],
+        ["--html", "/tmp/r.html", "--page", "--size-percent", "50"],
+        ["--html", "/tmp/r.html", "--page", "--size-percent", "50", "--width", "300"],
+        ["--url", "http://localhost:5173/", "--page", "--block"],
+    ])
+    func pageRefusesAnythingButAFullSizeFileOrURLPageAndCompanion(_ extra: [String]) {
+        #expect(rejects(["session", "overlay", "open"] + extra))
+    }
+
+    @Test func openHelpNamesTheNewRowForFollowAndThePageFlag() {
+        let open = Session.Overlay.Open.helpMessage(columns: 400)
+        #expect(open.contains("--page"))
+        #expect(open.contains("with --companion or --page, the new row"))
     }
 
     @Test func aPageMayBlockButAUrlMayNot() throws {

@@ -62,18 +62,26 @@ public enum CommandRestore {
         }
     }
 
-    /// Classify a pane's raw foreground argv for the `tree` read. Nil for an empty argv only; the two live
-    /// answers are the cases of `PaneForeground`. `extra` is the user's `$SHELL` basename, widening
-    /// recognition to a non-standard login shell exactly as `isIdleShell` does.
+    /// Classify a pane's raw foreground argv for the `tree` read. Nil for an empty argv and for one zmx still
+    /// holds (`isHeldCreation`); the two live answers are the cases of `PaneForeground`. `extra` is the
+    /// user's `$SHELL` basename, widening recognition to a non-standard login shell exactly as `isIdleShell` does.
     ///
     /// The shell basename is taken AFTER `stripLoginDash`, never before: `basename` splits on `/`, so it
     /// drops the login mark from a path form (`-/bin/zsh`) but keeps it on the bare form (`-zsh`), which is
     /// the common case and would otherwise reach callers as `-zsh`.
     public static func paneForeground(argv: [String], extra: String? = nil) -> PaneForeground? {
-        guard !argv.isEmpty else { return nil }
+        guard !argv.isEmpty, !isHeldCreation(argv) else { return nil }
         let stripped = stripLoginDash(argv)
         if isIdleShell(argv: argv, extra: extra) { return .foregroundShell(basename(stripped[0])) }
         return .program(stripped)
+    }
+
+    /// True for the argv of a pane child zmx holds until its first attach: before `exec` it still carries the
+    /// detached creator's argv, which names no program the pane runs and must not be replayed. The executable
+    /// is not matched, since agterm-server takes any zmx path; the daemon name is.
+    public static func isHeldCreation(_ argv: [String]) -> Bool {
+        argv.count >= 4 && argv[1] == "attach" && argv[2] == "--detached"
+            && (ZmxSupport.isDaemonName(argv[3]) || ZmxSupport.isScratchDaemonName(argv[3]))
     }
 
     /// Drop the leading `-` macOS dash-marks a login process's argv[0] with, so the argv names a program
@@ -117,14 +125,21 @@ public enum CommandRestore {
         return others.filter { $0.ppid == pgid }.map(\.pid).sorted()
     }
 
-    /// Whether a captured argv should be re-run on restore: false for an empty argv, one whose `argv[0]`
-    /// basename is in the user-editable `restore-denylist.conf` (`parseDenylist` builds it, no built-in
-    /// entries), or one carrying an `isUnreplayable` scalar. Refusing HERE rather than at capture keeps
-    /// `hadForeground` true, so `restorePlan` still preempts a stale `initialCommand`.
-    public static func shouldRestore(argv: [String], denylist: Set<String>) -> Bool {
+    /// shouldRestore says whether a captured `argv` replays as typed into `receivingShell`, the interactive shell,
+    /// nil when nothing types it. Refusing here rather than at capture keeps `hadForeground` true, so
+    /// `restorePlan` still preempts a stale `initialCommand`.
+    public static func shouldRestore(argv: [String], denylist: Set<String>, receivingShell: String? = nil) -> Bool {
         guard let first = argv.first, !first.isEmpty else { return false }
         if argv.contains(where: { $0.unicodeScalars.contains(where: isUnreplayable) }) { return false }
+        if let receivingShell, expandsHistoryInsideQuotes(receivingShell), argv.contains(where: { $0.contains("!") }) {
+            return false
+        }
         return !denylist.contains(basename(first))
+    }
+
+    /// expandsHistoryInsideQuotes: interactive csh and tcsh substitute `!` history even inside single quotes.
+    private static func expandsHistoryInsideQuotes(_ shell: String) -> Bool {
+        ["tcsh", "csh"].contains(basename(shell))
     }
 
     /// Two unrelated reasons, one predicate because both end at the same plain shell: a control character
@@ -223,9 +238,13 @@ public enum CommandRestore {
                            waitAfterCommand: command != nil && inputs.requestedWait)
     }
 
+    /// defaultDenylist is the starter `restore-denylist.conf`'s entries, the terminal multiplexers, which re-run
+    /// only to an empty session. agterm-server, which has no such file, applies it.
+    public static let defaultDenylist: Set<String> = ["tmux", "screen", "zellij"]
+
     /// Parse `restore-denylist.conf` into a set of program basenames NOT to re-run on restore: one entry
-    /// per line, trimmed; blank lines and `#` comments ignored. There is NO built-in list — the file is
-    /// the whole source (seeded with the terminal multiplexers on first launch).
+    /// per line, trimmed; blank lines and `#` comments ignored. Nothing is merged in: on the Mac the file is
+    /// the whole source, its starter listing the same multiplexers as `defaultDenylist`.
     public static func parseDenylist(_ text: String) -> Set<String> {
         var result: Set<String> = []
         for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
@@ -237,15 +256,29 @@ public enum CommandRestore {
     }
 
     /// Render an argv into one POSIX shell command line, single-quoting each argument (so spaces, `$`,
-    /// globs and quotes survive intact) and space-joining; fed to a restored login shell via
-    /// `initial_input`. Quoting is a PARSER escape, so it inverts capture only for what `shouldRestore` accepted.
+    /// globs and quotes survive intact) and space-joining.
+    /// Quoting is a PARSER escape, so it inverts capture only for what `shouldRestore` accepted.
     public static func shellQuotedLine(_ argv: [String]) -> String {
         argv.map(shellQuote).joined(separator: " ")
     }
 
+    /// Quote one word that sh, zsh, tcsh and fish all read alike: an apostrophe or a backslash goes
+    /// outside the quotes, escaped, since fish treats both specially inside single quotes.
+    public static func accountShellQuoted(_ value: String) -> String {
+        var quoted = "'"
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "'": quoted += "'\\''"
+            case "\\": quoted += "'\\\\'"
+            default: quoted.unicodeScalars.append(scalar)
+            }
+        }
+        return quoted + "'"
+    }
+
     /// POSIX single-quote one argument: wrap in `'…'`, and render each embedded `'` as `'\''`.
     private static func shellQuote(_ arg: String) -> String {
-        "'" + arg.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        "'" + arg.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
     }
 
     /// Parse a macOS `KERN_PROCARGS2` blob into the process's argv. Layout: a host-order `Int32` argc,

@@ -18,32 +18,6 @@ extension AppController {
         gtk_widget_set_visible(W(badge), 1)
     }
 
-    static func applySessionInfoMarkup(_ spans: [SessionInfoSpan]?, to label: OpaquePointer?) {
-        guard let label else { return }
-        guard let spans, !spans.isEmpty else {
-            gtk_widget_set_visible(W(label), 0)
-            gtk_label_set_text(label, "")
-            return
-        }
-        var markup = ""
-        for span in spans {
-            guard let escaped = g_markup_escape_text(span.text, gssize(span.text.utf8.count)) else { continue }
-            defer { g_free(escaped) }
-            var piece = String(cString: escaped)
-            if span.bold { piece = "<b>\(piece)</b>" }
-            if span.italic { piece = "<i>\(piece)</i>" }
-            if span.code { piece = "<tt>\(piece)</tt>" }
-            if let color = span.color {
-                piece = "<span foreground=\"\(color.rawValue)\">\(piece)</span>"
-            } else if span.dim {
-                piece = "<span alpha=\"50%\">\(piece)</span>"
-            }
-            markup += piece
-        }
-        markup.withCString { gtk_label_set_markup(label, $0) }
-        gtk_widget_set_visible(W(label), 1)
-    }
-
     func updateSessionRow(_ id: UUID, content: SidebarSnapshot.RowContent) {
         guard let widgets = sidebarRuntime.rows[id] else { return }
         let previous = widgets.applied
@@ -70,6 +44,14 @@ extension AppController {
         if previous?.leadIconName != content.leadIconName {
             gtk_image_set_from_icon_name(widgets.lead, content.leadIconName)
         }
+        if previous?.iconVisible != content.iconVisible {
+            gtk_widget_set_visible(W(widgets.lead), content.iconVisible ? 1 : 0)
+        }
+        if !content.iconVisible, let notice = content.notice {
+            gtk_widget_set_tooltip_text(W(named.widget), notice)
+        } else if previous?.iconVisible == false, previous?.notice != nil {
+            gtk_widget_set_tooltip_text(W(named.widget), store.sidebarMode == .flagged ? content.name : nil)
+        }
         if previous?.notice != content.notice {
             if let notice = content.notice {
                 notice.withCString { gtk_widget_set_tooltip_text(W(widgets.lead), $0) }
@@ -79,13 +61,8 @@ extension AppController {
         }
         if previous?.star != content.star { gtk_widget_set_visible(W(widgets.star), content.star ? 1 : 0) }
         if previous?.badge != content.badge { Self.applyRowBadge(content.badge, to: widgets.badge) }
-        if previous?.iconVisible != content.iconVisible {
-            gtk_widget_set_visible(W(widgets.lead), content.iconVisible ? 1 : 0)
-        }
-        if previous?.infoSpans != content.infoSpans {
-            Self.applySessionInfoMarkup(content.infoSpans, to: widgets.infoLabel)
-        }
         applyCompanionRowWidgets(widgets, content: content)
+        applySessionInfo(widgets, content: content)
         widgets.applied = applied
     }
 
@@ -95,6 +72,7 @@ extension AppController {
               let name = widgets.name, let icon = widgets.icon else { return }
         let previous = widgets.applied
         guard previous != content else { return }
+        gtk_widget_set_visible(W(icon), content.iconVisible ? 1 : 0)
         var applied = content
         let slot = NameSlot(current: name, box: widgets.header, after: icon)
         let named = applyNameWidget(slot,
@@ -111,9 +89,6 @@ extension AppController {
         if previous?.focusMember != content.focusMember {
             applyWorkspaceFocusMembership(icon, member: content.focusMember)
         }
-        if previous?.iconVisible != content.iconVisible {
-            gtk_widget_set_visible(W(icon), content.iconVisible ? 1 : 0)
-        }
         if let add = widgets.add {
             if previous?.addVisible != content.addVisible {
                 gtk_widget_set_visible(W(add), content.addVisible ? 1 : 0)
@@ -122,6 +97,7 @@ extension AppController {
                 Self.applyAddSessionTooltip(add, workspace: content.name)
             }
         }
+        if let disc = widgets.disc { gtk_widget_set_visible(W(disc), content.chevronVisible ? 1 : 0) }
         if previous?.expanded != content.expanded, let disc = widgets.disc {
             gtk_button_set_icon_name(BUTTON(disc), Self.disclosureIconName(expanded: content.expanded))
         }

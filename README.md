@@ -41,7 +41,7 @@ Code layout:
 
 ### Linux feature parity and platform differences
 
-The `linux-port` branch carries the exact upstream v0.39.1 terminal model and control protocol, including
+The `linux-port` branch carries the exact upstream v0.44.1 terminal model and control protocol, including
 split/scratch/overlay terminals, Quick terminal input and read-back, terminal zoom, fullscreen,
 recently closed sessions with grouped undo, light/dark themes, configurable toolbar and sidebar text,
 recent-session and attention popovers, agent status in the multi-session dashboard, stable pane status
@@ -67,7 +67,43 @@ Attached sessions mirror origin status, context, notifications, HUDs, asks, over
 changes through a presentation stream.
 Remote file pages stream their granted assets and bridge requests from the origin through SSH.
 Companions appear as nested, collapsible rows, including terminal duplicates and temporary page companions.
+Sessions can also live above the named workspaces, without a workspace header.
+Use **New Top-Level Session** in the palette, or `agtermctl session new --workspace root`.
+**Move to…** chooses a workspace or Top-Level Sessions; **Move Under…** nests a row under another session.
+Dragging onto a session nests it; dragging a companion between top-level rows promotes it.
+Attached top-level rows follow newly created or moved origin companions without changing the selected session.
 Closing an attached page view leaves its origin page alive; a parent shell can respawn while its companions remain.
+Remote group attach includes companions with per-member results and can adopt a standalone attached companion
+under its matching parent.
+Local PNG, JPEG, GIF, WebP, and Markdown files open as pages through terminal links or `--image`/`--markdown`.
+On Linux, Ctrl-click supports local paths under `/home`, including plain printed paths and OSC 8 `file://` links.
+An `open` rule in `keymap.conf` can replace the built-in page for a detected file path.
+For example, `open *.txt xdg-open "$AGT_PATH"` runs in your home directory with the clicked pane's `AGT_*` context.
+OSC 8 links keep their built-in route, and remote openers receive a bounded private snapshot of the origin file.
+Ctrl+Shift+V, the Paste palette action, `session paste`, and terminal drops share file-transfer handling.
+Files and folders go to the pane's origin before their paths are pasted; clipboard images stage as PNG files.
+Staged pastes expire after 24 hours, and opener snapshots after one hour.
+External `agterm://session/<UUID>` links select an existing session through the desktop URI handler.
+The macOS automount-root restrictions apply only on macOS; remote file hosts and UNC paths remain blocked on both platforms.
+Markdown uses the bundled renderer with contained local pictures; authored scripts, network resources, and
+the control bridge are unavailable in generated image and Markdown pages.
+The per-pane message bus supports send, read, acknowledgement, and waiting, with pending counts in `tree`.
+Runtime session info supports one-line Markdown, timed expiry, and Always, Flagged, or Off sidebar display.
+Preferences also controls workspace and session icon visibility, workspace chevrons, and compact sidebar density.
+Source/text pages, path:line links, bounded log following, page search, diff highlighting and change navigation,
+and inert HTML documents follow upstream v0.43.0.
+Generated content pages also work on a session's remote viewer, including text search, wrapping, JSONL expansion,
+log following, and diff file navigation through the origin.
+Remote windows mirror a headless `agterm-server` or a Live-mode desktop origin through catalog snapshots,
+updates, and operation receipts.
+The palette offers New Remote Session, Open Remote Window, and Detached Sessions.
+Structural edits run on the origin; closing an ordinary attached row detaches it, while Terminate on Origin ends it there.
+Attached terminals and top-level page rows reconnect after relaunch.
+Companions can be converted and moved under another parent through GTK and the control API.
+Session-bound asks and pickers follow the presenting pane and retain their deadlines.
+Markdown links navigate within the granted folder, and remote loopback HTTP links use SSH port forwarding.
+`agtermctl server install` installs the exact matching upstream server archive after checking its bundled SHA-256 pin.
+See [Linux file pages](agterm-linux/docs/file-pages.md) for controls, limits, and the renderer boundary.
 Session and workspace tints, plain or grouped flagged lists, membership editors, and flagged ordering are
 available through GTK actions and the control socket.
 Overlay hide/show preserves the running program or page, and floating program and page overlays accept
@@ -84,11 +120,17 @@ The Linux command palette offers **Clear Recent Items** whenever recently closed
 The same app-wide cleanup is available as `agtermctl recent clear`.
 Preferences exposes Quick Terminal sizing, cursor shape and blink, and Fresh shells, Re-run commands, or
 experimental Live sessions restore.
-Live mode uses the bundled pinned zmx runtime for primary and split panes; scratch, overlay, and Quick
-terminals remain temporary.
-It requires zsh or fish as the password-database login shell and the matching bundled Ghostty integration.
+Live mode uses the bundled pinned zmx runtime for primary, split, and scratch panes.
+Scratch processes survive hiding and application relaunch; overlay and Quick terminals remain temporary.
+It requires zsh or fish as the password-database login shell or as the absolute shell path in Ghostty’s `command` setting,
+with the matching bundled Ghostty integration.
 The mode is latched at process startup, and a missing daemon after reboot falls back to recreating the pane
 from its last cleanly captured command.
+The libghostty pin remains Ghostty v1.4.0 with the compatible upstream v0.43.0 patches.
+Kitty clipboard (OSC 5522) text reads and multi-representation writes are supported.
+Kitty image reads are not: reads serve text only.
+Kitty writes to PRIMARY are unsupported; copy-on-select to PRIMARY still works.
+Hidden panes retain their GPU resources.
 
 Linux uses desktop conventions: key labels are Ctrl/Shift rather than Command/Option, native chrome is
 provided by libadwaita, and local `file://` links open their containing folder in the default file manager.
@@ -142,11 +184,15 @@ What it does:
 - **Workspaces.** Sessions are grouped under named workspaces like "work" and "personal", which keeps a screen of concurrent sessions organized. You reach a session by name, by recency, or from the keyboard.
 - **Control API and CLI.** A bundled tool, `agtermctl`, drives almost everything over a local socket: create sessions, type into them, run a program in an overlay and read its exit status, move and resize windows, or post a notification tied to a specific session. A script or an agent can set up and drive its own layout, and send you a notification from the session it was working in.
 - **Splits, scratch, and overlays.** Split a session into two shells side by side or top and bottom, open a scratch terminal over it, or run a program in a full or floating overlay without disturbing the shell underneath.
+- **Companions.** Keep a log tail, a watcher, a second shell, or an HTML page pinned under a session in the sidebar: companions move, fold, and close with it. Duplicate as Companion copies a session's split layout and starts another copy of each pane's program.
+- **Remote sessions.** Attach a session from another host through key-based SSH, including its split and companions, with `agtermctl zmx attach --companions`. Status, notifications, HUD, and context follow the origin session.
 - **Three restore modes.** Restore fresh shells, rerun cleanly captured commands, or keep primary and split processes alive with zmx. Linux packages include the pinned zmx runtime.
 - **Agent skill.** An installable skill teaches Claude Code or Codex the control model and the `agtermctl` commands, so an agent running inside agterm can build its own layout, run overlays, manage windows, and show images inline without you explaining the API. On Linux, manage it from **Preferences ▸ Integrations**.
 - **Agent status.** A coding agent reports its state (active, blocked, or completed) onto its session's row, so you can see which of many running agents needs you. On Linux, inspect and install the Claude Code, Codex, Pi, OpenCode, and shell hooks from **Preferences ▸ Integrations**.
 
 A lot of "does it have X?" questions have the same answer: bind X yourself. A `command` line in `keymap.conf` turns any shell line into a key chord, and an overlay gives an interactive program a real terminal over the session, so a file manager, a git UI, or a database browser is one line away. Bigger workflows become scripts, which is what the [cookbook](cookbook/) collects.
+
+See the [Linux cookbook notes](agterm-linux/docs/cookbook.md) for host paths and native Docker networking.
 
 You are not meant to write those lines by hand. Install the agent skill (Help ▸ Install Agent Skill…) and ask the agent in your session for what you want, and it writes the line with the right syntax, targeting, and PATH handling. [Extend agterm](https://agterm.com/docs#extend) shows that, and teaches enough of the model to read and change what comes back.
 
@@ -207,7 +253,7 @@ A file open in the quick terminal, the window's shared scratch overlay:
 
 ### Linux
 
-Linux releases are published from this fork as DEB, RPM, and relocatable tar artifacts.
+Linux releases are published from this fork as DEB, RPM, Arch, and relocatable tar artifacts.
 Download them from the [agterm-linux releases page](https://github.com/melonamin/agterm-linux/releases).
 These formats use the host's WebKitGTK 6.0 package, including its web and network process helpers.
 
@@ -223,16 +269,42 @@ On a modern Fedora-compatible system with glibc 2.39 or newer:
 sudo dnf install ./agterm-linux-vX.Y.Z-x86_64.rpm
 ```
 
+On Arch Linux, install the release package directly; no AUR account or helper is required:
+
+```sh
+sudo pacman -U ./agterm-linux-bin-X.Y.Z-1-x86_64.pkg.tar.zst
+```
+
+Arch packages are included for stable releases and `+linux.N` revisions, starting with the next release.
+Prereleases retain DEB, RPM, and tar formats.
+Download a new package and repeat `pacman -U` to upgrade; GitHub Releases is not a pacman repository.
+
 The tarball bundles the Swift runtime, libghostty, Ghostty resources, and zmx but expects GTK4,
-libadwaita, and WebKitGTK 6.0 from the host:
+libadwaita, WebKitGTK 6.0, and libcurl from the host.
+Agent status hooks also require Python 3 and jq:
 
 ```sh
 tar xzf agterm-linux-vX.Y.Z-x86_64.tar.gz
 ./agterm-linux/bin/agterm-linux
 ```
 
-All artifacts are built for x86_64 on Ubuntu 24.04.
-Each release includes consolidated SHA-256 checksums and GitHub build-provenance attestations.
+All release binaries are built for x86_64 on Ubuntu 24.04.
+Each release includes consolidated SHA-256 checksums and GitHub build-provenance attestations,
+including the Arch package when present.
+
+```sh
+sha256sum --ignore-missing --check agterm-linux-vX.Y.Z-SHA256SUMS
+gh attestation verify agterm-linux-bin-X.Y.Z-1-x86_64.pkg.tar.zst --repo melonamin/agterm-linux
+```
+
+Arch users can build the binary package by running `makepkg -si` inside `packaging/aur/`.
+The `agterm-linux-bin` AUR package is maintained separately; automated updates require an SSH key
+authorized by its existing maintainer, configured as this repository's `AUR_SSH_PRIVATE_KEY` secret.
+Stable Linux releases and `+linux.N` revisions update AUR after GitHub publication.
+Prereleases are excluded, older release rebuilds cannot downgrade AUR, and an unconfigured key skips
+publication with a notice while preserving the GitHub release.
+The publisher uses the maintained workflow's package template, so older tags need not contain AUR files.
+CI builds and installs the current packaged release in clean Arch and exercises its GTK and WebKit paths.
 
 ### macOS
 
@@ -269,10 +341,11 @@ Requirements:
 
 - Swift 6.3.2.
 - GTK4, libadwaita, WebKitGTK 6.0, libepoxy, pkg-config, git, curl, ca-certificates, and xz.
-- Python 3 at runtime for the bundled Codex status hooks; DEB and RPM installs include this dependency.
+- Python 3 and jq at runtime for agent status hooks; DEB, RPM and Arch installs include these dependencies.
 - SVG image loading at runtime for toolbar and sidebar icons (`librsvg2-common` on Ubuntu/Debian).
+- WebP image loading at runtime for image and Markdown pages (`webp-pixbuf-loader`).
 - zsh, required by the shared `agtermCore` tests.
-- Zig 0.16.0 for the vendored libghostty and zmx builds.
+- Zig 0.17.0 for Ghostty and zmx (install with mise; set `GHOSTTY_ZIG` when not using mise).
 
 ```sh
 scripts/setup-linux.sh
@@ -284,8 +357,8 @@ dependency, shell integration, and compiled `xterm-ghostty` terminfo.
 It reuses vendored caches only when libghostty matches the current architecture, the Ghostty resources are
 complete, and the zmx revision matches; release staging rejects a partial cache.
 The libghostty cache stamp includes every applied patch.
-Linux applies upstream's mailbox teardown fix before its renderer patches; the compatibility patch drops
-two Kitty clipboard message cases absent from the Linux Ghostty pin while retaining the teardown drain.
+Both runtimes use explicit Linux targets with baseline CPUs; the zmx cache stamp includes its target and patches.
+Linux applies upstream's mailbox teardown patch at `83fb956` (Ghostty v1.4.0), before its renderer patches.
 At runtime Linux advertises `TERM=xterm-ghostty` only when both shell integration and the sibling terminfo database
 resolve, and safely uses `TERM=xterm-256color` when they do not.
 
@@ -302,13 +375,25 @@ cd ..
 scripts/dist-linux.sh
 ```
 
-The release set uses one staged payload for tar, DEB, and RPM.
-It additionally requires nFPM, ImageMagick, RPM tools, and `cpio`:
+The release set uses one staged payload for tar, DEB, RPM, and Arch.
+It additionally requires nFPM, ImageMagick, RPM tools, `cpio`, and Docker for the Arch build
+(plus `zstd` to extract the resulting Arch package for local verification):
 
 ```sh
 scripts/package-linux.sh 0.33.1
 scripts/verify-linux-packages.sh 0.33.1
+# Stable releases/revisions: Docker builds and tests the same local payload in clean Arch,
+# exports the package to dist-linux, and updates its consolidated checksum manifest.
+scripts/test-aur-package.sh 0.33.1 dist-linux
+scripts/verify-linux-packages.sh 0.33.1
 ```
+
+The Arch build reuses `packaging/aur/PKGBUILD` with local, checksum-verified sources;
+it does not require the release to exist on GitHub or AUR credentials.
+It installs the package and exercises the installed GTK/WebKit/resources before exporting it.
+The release workflow attests and publishes the complete artifact set only after this check passes.
+Use `scripts/verify-published-linux-release.sh TAG --require-arch` to verify a new stable release;
+omit the option when checking historical releases that predate Arch artifacts.
 
 The GitHub release workflow pins and verifies nFPM before packaging.
 Branch and release CI compile the GTK package in Swift 6 language mode and run the complete real GTK
@@ -381,6 +466,7 @@ If Linux-only fixes must follow an already-published upstream-matched release, u
 The release workflow checks out the exact existing tag, reruns shared-core tests and strict SwiftLint,
 builds and validates the release formats, then publishes the x86_64 artifacts, consolidated SHA-256
 checksums, and GitHub build-provenance attestations.
+Rebuilding an existing tag uses the maintained workflow and the exact tagged source without moving the tag.
 Release notes copy the matching upstream product notes, omit its macOS installation boilerplate, and
 append a separate Linux section with formats, compatibility, verification, and source details.
 
@@ -418,7 +504,7 @@ agterm arranges terminals into a small hierarchy. These are the only terms you n
 
 **Panes.** A session can split into two shells side by side. Both panes are part of the same session and share one sidebar row; a split is one session with two terminals, not two sessions. One pane is focused at a time, and the divider position is remembered.
 
-**Scratch terminal.** Every session has an extra shell, the scratch terminal, that you toggle on over the session and hide again without killing it. It opens in the session's directory and is for a quick aside next to your main work. It belongs to that one session and is not restored across launches.
+**Scratch terminal.** Every session has an extra shell, the scratch terminal, that you toggle on over the session and hide again without killing it. It opens in the session's directory and is for a quick aside next to your main work. It belongs to that one session; Live sessions mode restores its running process across launches.
 
 **Quick terminal.** The quick terminal is a single throwaway shell per window, not tied to any session. It drops over whatever session is active, for a command unrelated to what you are working on, and hiding it keeps the shell alive. It is not restored across launches.
 
@@ -470,7 +556,7 @@ Dropping more than 20 folders at once is rejected.
 **Reveal in Finder** on macOS or **Reveal in Files** on Linux opens the focused pane's current directory (and is disabled if that directory no longer exists).
 Folder-picking panels also start in the focused pane's directory when it is available.
 
-**Notifications.** A program in any session can raise a desktop notification (via OSC 9 / 777, or the control API). It shows as a banner and a count badge on the session's row unless that exact terminal surface is already focused in the active window; an explicit `agtermctl notify` request always delivers. Clicking the banner jumps to the exact pane that raised it and reopens its encoded window if it was closed in the meantime. Upstream macOS can optionally bounce its Dock icon while the app is in the background; Linux omits that setting because desktop shells provide no portable equivalent. The badge clears when you visit the session, or headlessly with `agtermctl session seen` — so an orchestrator driving a session over the socket can acknowledge its notifications without pulling focus to it (`agtermctl tree --json` reports each session's `unseen` count). For a coding agent that just needs to say it is waiting on you, [Agent status](#agent-status) is usually the better fit.
+**Notifications.** A program in any session can raise a desktop notification (via OSC 9 / 777, or the control API). It shows as a banner and a count badge on the session's row unless that exact terminal surface is already focused in the active window; an explicit `agtermctl notify` request always delivers. Clicking the banner jumps to the exact pane that raised it and reopens its encoded window if it was closed in the meantime. Upstream macOS can optionally bounce its Dock icon while the app is in the background; Linux omits that setting because desktop shells provide no portable equivalent. The badge clears on selection or physical input according to the Badge Reset preference, or headlessly with `agtermctl session seen` — so an orchestrator driving a session over the socket can acknowledge its notifications without pulling focus to it (`agtermctl tree --json` reports each session's `unseen` count). For a coding agent that just needs to say it is waiting on you, [Agent status](#agent-status) is usually the better fit.
 
 **Agent status.** A coding agent in a session can report its state (active, blocked, completed) onto that session's row, so a screen of concurrent agents shows which one needs you. See [Agent status](#agent-status) for wiring it up.
 
@@ -559,12 +645,16 @@ Claude Code and Codex share the same skill format, so it installs to detected `~
 
 The same skill is also published as a plugin from this repository, which is the better route if you keep your agent's config somewhere other than `~/.claude` or `~/.codex` — the agent does the installing, so the skill lands wherever that agent actually looks, and updates through the agent's own plugin commands:
 
+### Claude Code
+
 ```sh
-# Claude Code
 claude plugin marketplace add umputun/agterm
 claude plugin install agterm@agterm
+```
 
-# Codex
+### Codex
+
+```sh
 codex plugin marketplace add umputun/agterm
 codex plugin add agterm@agterm
 ```
@@ -587,6 +677,7 @@ sid=$(agtermctl session new --workspace "$ws" --cwd "$PWD" --no-select)
 agtermctl session split on --axis horizontal --target "$sid" # add a top-and-bottom shell
 agtermctl session type $'pwd\n' --target "$sid"           # drive a session you are not looking at
 agtermctl session text --target "$sid" --lines 10         # read its terminal back
+agtermctl msg send "build done" --to "$sid:bottom"        # leave a message in the bottom shell's mailbox
 agtermctl session status blocked --target "$sid"          # set the sidebar status glyph
 printf '%s\n' staging production | agtermctl pick --prompt "Deploy where?"   # open the native picker
 agtermctl ask "Deploy now?" --button yes=Deploy --button no=Not\ yet --default no  # ask a question, get the button

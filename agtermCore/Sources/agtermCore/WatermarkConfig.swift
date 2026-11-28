@@ -100,7 +100,7 @@ public enum WatermarkConfig {
     }
 
     /// Format a `Double` for a ghostty config value: integral without a trailing `.0` (`14.0` → `14`), else
-    /// the minimal decimal. Locale-independent (always `.`).
+    /// the minimal decimal. Locale-independent (always `.`) — `String(format:)` uses the C locale.
     /// Fixed-point, NOT `String(Double)`, whose scientific notation for tiny magnitudes (`1e-05`) ghostty's
     /// config parser rejects, silently dropping the line back to the default opacity.
     static func formatted(_ value: Double) -> String {

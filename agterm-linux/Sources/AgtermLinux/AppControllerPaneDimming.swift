@@ -100,18 +100,10 @@ extension AppController {
         quickVisible ? dimmed : 1
     }
 
-    func sessionDidReportFontSize(_ id: UUID, _ size: Double) {
-        store.setFontSize(id, size)
-    }
-
-    func surfaceDidFocus(_ id: UUID, isSplit: Bool) {
-        guard store.session(withID: id)?.hasSplit == true else { return }
-        store.setPaneFocus(isSplit, forSession: id)
-        if let s = store.session(withID: id) {
-            updatePaneDim(s)
-            // Pane focus changes the row's display name; the ordinary sync is the only writer of it.
-            syncSidebar()
+    func updateAllPaneDimming(windowOpacity: Double? = nil) {
+        for workspace in store.workspaces {
+            for session in workspace.sessions { updatePaneDim(session, windowOpacity: windowOpacity) }
         }
-        if id == store.selectedSessionID { updateTitle() }
+        updateCoverDimming(windowOpacity: windowOpacity)
     }
 }

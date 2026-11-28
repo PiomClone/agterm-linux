@@ -12,6 +12,7 @@ struct LinuxPaneLaunchProvider {
     let backedByZmx: Bool
     let shouldPace: Bool
     let resolve: @MainActor (StatusPane) -> LinuxLaunchSeed
+    let resolveDetached: @MainActor (StatusPane) -> LinuxLaunchSeed
 }
 
 struct LinuxLaunchSeedPolicy {
@@ -36,7 +37,7 @@ extension AppController {
         let identity = pane == .right ? session.splitPaneIdentity : session.paneIdentity
         let decision = gRestoreLaunchDecision
         let disposition: ZmxSupport.LaunchDisposition
-        let lead = ZmxLeadAttachment(claim: false)
+        let lead = ZmxLeadAttachment(claim: false, reclaim: identity.flatMap { ZmxLeadBook.shared.pendingReclaim(pane: $0) })
         if decision.requested == .live, session.remoteHost == nil, let identity {
             let configuration = try? LinuxZmxLaunch.configuration(
                 paneIdentity: identity, baseEnvironment: baseEnvironment, lead: lead
@@ -62,29 +63,28 @@ extension AppController {
         } else {
             environment = baseEnvironment
         }
-        return LinuxPaneLaunchProvider(
-            environment: environment,
-            backedByZmx: disposition.backedByZmx,
-            shouldPace: shouldPace
-        ) { [weak self, weak session] livePane in
+        let resolve: @MainActor (StatusPane, Bool) -> LinuxLaunchSeed = { [weak self, weak session] livePane, detached in
             guard let self, let session else {
                 return Self.unownedSeed(disposition: disposition)
             }
             return self.launchSeed(
-                session: session, pane: livePane, disposition: disposition, policy: policy
+                session: session, pane: livePane, disposition: disposition, policy: policy, detached: detached
             )
         }
+        return LinuxPaneLaunchProvider(environment: environment, backedByZmx: disposition.backedByZmx, shouldPace: shouldPace,
+            resolve: { resolve($0, false) }, resolveDetached: { resolve($0, true) })
     }
 
     private func launchSeed(session: Session, pane: StatusPane,
                             disposition: ZmxSupport.LaunchDisposition,
-                            policy: LinuxLaunchSeedPolicy) -> LinuxLaunchSeed {
+                            policy: LinuxLaunchSeedPolicy, detached: Bool = false) -> LinuxLaunchSeed {
         switch disposition {
         case .wrapped(let configuration):
             return LinuxLaunchSeed(
                 command: Self.wrappedAttachCommand(
                     configuration, replay: session.takePendingForegroundCommand(pane: pane),
-                    durable: durableCommand(session: session, pane: pane), denylist: policy.denylist, endsWithCommand: !session.wasRestored
+                    durable: durableCommand(session: session, pane: pane), denylist: policy.denylist, endsWithCommand: !session.wasRestored,
+                    detached: detached
                 ),
                 initialInput: nil,
                 waitAfterCommand: !session.wasRestored && requestedWait(session: session, pane: pane)
@@ -119,10 +119,13 @@ extension AppController {
 
     /// A captured argv, even a denylisted one, preempts the durable creation command after daemon loss.
     nonisolated static func wrappedAttachCommand(_ configuration: ZmxSupport.Configuration, replay: [String]?,
-                                                 durable: String?, denylist: Set<String>, endsWithCommand: Bool = false) -> String {
-        ZmxSupport.attachCommand(configuration, replaying: replay,
-                                 creationCommand: replay == nil && !endsWithCommand ? durable : nil,
-                                 paneCommand: replay == nil && endsWithCommand ? durable : nil, denylist: denylist)
+                                                 durable: String?, denylist: Set<String>, endsWithCommand: Bool = false,
+                                                 detached: Bool = false) -> String {
+        let command = ZmxSupport.attachCommand(configuration, replaying: replay,
+            creationCommand: replay == nil && !endsWithCommand ? durable : nil,
+            paneCommand: replay == nil && endsWithCommand ? durable : nil, denylist: denylist, detached: detached)
+        let program = replay.map { CommandRestore.shouldRestore(argv: $0, denylist: denylist) } ?? (durable != nil)
+        return LinuxZmxLaunch.holdUntilAttached(command, program: program)
     }
 
     private func shouldPace(session: Session, pane: StatusPane,

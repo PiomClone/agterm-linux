@@ -56,12 +56,10 @@ final class AppActions {
     /// for a banner-clicked session whose window had closed. Nil before the scene `.task` runs.
     var openWindow: ((WindowInfo.ID) -> Void)?
 
-    /// The settings model, holding the parsed keymap whose custom commands feed the action palette. It and
-    /// `customCommandRunner` are built AFTER `actions` in `agtermApp.init`, so both are wired from the scene
-    /// `.task` rather than passed to `init(library:)` — an init-order break. Nil until that `.task` runs.
+    /// settingsModel is wired during app initialization, before commands are evaluated.
     var settingsModel: SettingsModel?
 
-    /// The custom-command runner the palette's custom items invoke. Wired in the scene `.task` like `settingsModel`.
+    /// customCommandRunner runs the palette's custom commands; wired in the scene `.task`.
     var customCommandRunner: CustomCommandRunner?
 
     /// The command-palette controller, so "Select Theme…" and the View menu item can open the `.themes`
@@ -110,13 +108,23 @@ final class AppActions {
     func newWorkspace() {
         guard uiActionsEnabled else { return }
         guard let store else { return }
+        if performRemote(.newWorkspace(name: nil), in: store) { return }
         store.addWorkspace(name: store.defaultWorkspaceName)
     }
 
     func newSession() {
-        guard uiActionsEnabled else { return }
-        guard let store, let workspaceID = store.currentWorkspaceID,
-              let session = store.addSession(toWorkspace: workspaceID, cwd: resolvedNewSessionCwd(),
+        guard uiActionsEnabled, let store, let workspaceID = store.currentWorkspaceID else { return }
+        newSession(inWorkspace: workspaceID, of: store)
+    }
+
+    func newRootSession() {
+        guard uiActionsEnabled, let store, let root = store.rootWorkspace?.id else { return }
+        newSession(inWorkspace: root, of: store)
+    }
+
+    private func newSession(inWorkspace workspaceID: UUID, of store: AppStore) {
+        if store.remoteActions != nil { return newRemoteSession(inWorkspace: workspaceID, of: store) }
+        guard let session = store.addSession(toWorkspace: workspaceID, cwd: resolvedNewSessionCwd(in: workspaceID, store: store),
                                              at: resolvedNewSessionIndex(in: workspaceID, store: store))
         else { return }
         // note activity so the new session buys the full idle grace before auto-follow moves the selection.
@@ -126,11 +134,13 @@ final class AppActions {
     }
 
     /// The cwd for a new session: the new-session-directory setting (home / the current session's cwd / a
-    /// fixed custom dir) resolved against the active session's focused-pane cwd, home when `settingsModel`
-    /// isn't wired. Read as the `addSession` argument, so it captures the cwd BEFORE the new session exists.
-    func resolvedNewSessionCwd() -> String {
+    /// fixed custom dir) resolved against the focused-pane cwd of `workspaceID`'s directory source in the
+    /// supplied store, home when `settingsModel` isn't wired. Read as the `addSession` argument, so it
+    /// captures the cwd BEFORE the new session exists.
+    func resolvedNewSessionCwd(in workspaceID: UUID, store: AppStore) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let current = store?.activeSession.map { $0.localWorkingDirectory(reported: $0.focusedCwd, homeDirectory: home) }
+        let source = store.newSessionDirectorySource(inWorkspace: workspaceID)
+        let current = source.map { $0.localWorkingDirectory(reported: $0.focusedCwd, homeDirectory: home) }
         return settingsModel?.settings.resolveNewSessionCwd(currentSessionCwd: current, home: home) ?? home
     }
 
@@ -142,7 +152,7 @@ final class AppActions {
 
     func openDirectory() {
         guard uiActionsEnabled else { return }
-        guard let store, let workspaceID = store.currentWorkspaceID else { return }
+        guard let store, store.remoteActions == nil, let workspaceID = store.currentWorkspaceID else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -161,8 +171,13 @@ final class AppActions {
     /// Opens a new session at `directory` in the last-active window — the target of `open -a agterm /path`,
     /// the OS "open terminal here" integration. Mirrors `newSession()` but seeds the cwd from `directory`.
     /// NOT `uiActionsEnabled` gated: an external OS command, like a socket command, must land through a modal
-    /// zoom/dashboard. Returns whether one was created, so the delegate's drain retries until a store resolves.
+    /// zoom/dashboard. Returns true once the folder is settled, created or refused by a remote window; false keeps
+    /// it queued, so the delegate's drain retries until a store resolves.
     func openSession(atDirectory directory: String) -> Bool {
+        if store?.remoteActions != nil {
+            NotificationManager.shared.notifyCommandFailure(name: "Open Directory", detail: "a remote window shows only its server's sessions")
+            return true
+        }
         guard let store, let workspaceID = store.currentWorkspaceID,
               let session = store.addSession(toWorkspace: workspaceID, cwd: directory)
         else { return false }
@@ -176,6 +191,13 @@ final class AppActions {
     /// like the other sidebar row actions, so a background window's context menu acts on its own row. Adds
     /// the select + focus New Session does; the control path calls `store.duplicateSession` for the id.
     func duplicateSession(_ id: UUID, in store: AppStore) {
+        if store.remoteActions != nil, let workspace = store.sessionLocation(ofSession: id)?.workspace {
+            let shell = RemoteShellOptions(cwd: store.session(withID: id)?.focusedCwd)
+            performRemote(.newSession(workspace: workspace, anchor: .after(id), shell: shell), in: store, select: true)
+            return
+        }
+        if forwardAttached(ControlRequest(cmd: .sessionDuplicate, target: id.uuidString), row: id, in: store,
+                           action: "Duplicate Session") { return }
         guard let session = store.duplicateSession(id) else { return }
         store.noteUserActivity()
         store.selectSession(session.id)
@@ -244,11 +266,15 @@ final class AppActions {
             store.closeOverlay(session.id)
             return true
         }
-        if session.scratchActive { store.toggleScratch(session.id); return true }
+        if session.scratchActive { setScratchShown(false, of: session, in: store); return true }
         // the focused pane's own overlay is the last cover: without this rung ⌘W over one falls straight
         // through and closes the SESSION. An overlay on the other pane is not in front of the user, so it
         // does not intercept — that pane stays live and ⌘W keeps its ordinary meaning.
         if let pane = session.focusedOverlayPane { store.closePaneOverlay(session.id, pane: pane); return true }
+        if closeRemote([session.id], in: store) {
+            focusActiveSession()
+            return true
+        }
         // handled either way — returning true on cancel keeps the File menu from closing the whole window.
         guard confirmCloseSession(session, companions: store.companions(of: session.id)) else { return true }
         closeSessionAfterConfirmation(session.id, in: store)
@@ -291,7 +317,20 @@ final class AppActions {
     /// session; ⌘W/menu/palette use `closeActiveSession`, and the control `session.close` never prompts.
     func closeSession(_ id: UUID, in store: AppStore) {
         guard uiActionsEnabled else { return }
+        confirmAndCloseSession(id, in: store)
+    }
+
+    /// closePageSession closes page row `id` for its page's `window.close()` with the usual confirmation; false
+    /// only while a picker is pending in the page's own window, true once it closed or was cancelled.
+    func closePageSession(_ id: UUID, in store: AppStore) -> Bool {
+        if PickRegistry.shared.controller(for: library.windowID(for: store))?.modalPending == true { return false }
+        confirmAndCloseSession(id, in: store)
+        return true
+    }
+
+    private func confirmAndCloseSession(_ id: UUID, in store: AppStore) {
         guard let session = store.session(withID: id) else { return }
+        if closeRemote([id], in: store) { return }
         guard confirmCloseSession(session, companions: store.companions(of: session.id)) else { return }
         closeSessionAfterConfirmation(id, in: store)
     }
@@ -300,6 +339,11 @@ final class AppActions {
     func undoClose() {
         guard uiActionsEnabled else { return }
         guard let store else { return }
+        if store.remoteActions != nil {
+            undoRemoteClose(in: store)
+            return
+        }
+        if undoOriginCloseIfNewer(than: store) { return }
         let restored = withAnimation(.easeInOut(duration: 0.16)) {
             store.undoPendingClose()
         }
@@ -315,6 +359,8 @@ final class AppActions {
 
     func openLatestRecentClosed() {
         guard uiActionsEnabled else { return }
+        if serverRecentItems != nil { return openServerRecent(nil) }
+        if let attached = newestAttachedRecent { return openAttachedRecent(attached.id) }
         guard let owner = library.reopenLatestRecentClosedReportingWindow() else { return }
         revealRestoredWindow(owner)
     }
@@ -356,7 +402,7 @@ final class AppActions {
     func clearActiveSessionStatus() {
         guard uiActionsEnabled else { return }
         guard let store, let id = store.selectedSessionID else { return }
-        store.setAgentIndicator(AgentIndicator(), forSession: id)
+        store.clearStatus(id)
     }
 
     /// Re-read `keymap.conf`, re-rendering the menu shortcuts and rebuilding the custom-command runner +
@@ -376,7 +422,7 @@ final class AppActions {
         if store.openOverlay(id, command: ConfigPaths.editorCommand(forPath: path), sizePercent: 95) {
             keymapEditOverlaySession = id
         } else {
-            beepIfHiddenOverlayRefused(id)
+            answerHiddenOverlayRefusal(id)
         }
     }
 
@@ -399,7 +445,7 @@ final class AppActions {
         if store.openOverlay(id, command: ConfigPaths.editorCommand(forPath: settingsModel.hooksPath), sizePercent: 95) {
             hooksEditOverlaySession = id
         } else {
-            beepIfHiddenOverlayRefused(id)
+            answerHiddenOverlayRefusal(id)
         }
     }
 
@@ -429,7 +475,7 @@ final class AppActions {
             ghosttyEditOverlaySession = id
             ghosttyEditOverlaySnapshot = try? String(contentsOfFile: path, encoding: .utf8)
         } else {
-            beepIfHiddenOverlayRefused(id)
+            answerHiddenOverlayRefusal(id)
         }
     }
 
@@ -444,12 +490,14 @@ final class AppActions {
     }
 
     /// Delete a workspace and all its sessions from `store`'s window. Confirms while it still has sessions
-    /// (the delete ends their shells), no prompt when empty, no-op when only one workspace remains — one is
-    /// always kept. The row's "Delete Workspace" passes its OWN window-local store: the frontmost one would
+    /// (the delete ends their shells), no prompt when empty; the last named one goes too, leaving the root. The
+    /// row's "Delete Workspace" passes its OWN window-local store: the frontmost one would
     /// find no such id and silently do nothing. Ungated like the other store-scoped row actions — a window
     /// renders no sidebar while its zoom or dashboard is up, so the row menu is unreachable in exactly the
     /// state the gate covers, and a frontmost modal must not block a background window's row.
     func deleteWorkspace(_ workspaceID: UUID, in store: AppStore) {
+        guard store.rootRefusal(workspaceID) == nil else { return }
+        if closeRemoteWorkspace(workspaceID, in: store) { return }
         guard store.canRemoveWorkspace,
               let workspace = store.workspaces.first(where: { $0.id == workspaceID }) else { return }
         if !workspace.sessions.isEmpty, !confirmDeleteWorkspace(workspace) { return }
@@ -492,68 +540,9 @@ final class AppActions {
 
     /// Move a session to another workspace (used by the palette's "Move Session to …" items).
     func moveSession(_ sessionID: UUID, toWorkspace workspaceID: UUID) {
-        guard uiActionsEnabled else { return }
-        store?.moveSession(sessionID, toWorkspace: workspaceID)
-    }
-
-    // MARK: - Sidebar tree expansion
-
-    /// Expand every workspace in the frontmost window's sidebar. No-op when no window is open.
-    func expandAllWorkspaces() {
-        guard uiActionsEnabled else { return }
-        guard let store else { return }
-        expandAllWorkspaces(in: store)
-    }
-
-    /// Expand every workspace in `store`'s window sidebar. The sidebar owns the outline, so this posts a
-    /// store-scoped notification and only that window's `WorkspaceSidebar.Coordinator` acts — how
-    /// `sidebar.expand` targets a specific (default frontmost) window. No-op under the flat flagged list (no rows).
-    func expandAllWorkspaces(in store: AppStore) {
-        NotificationCenter.default.post(name: .agtermExpandWorkspaces, object: store)
-    }
-
-    /// Collapse every workspace except the active one in the frontmost window's sidebar. No-op with no window.
-    func collapseOtherWorkspaces() {
-        guard uiActionsEnabled else { return }
-        guard let store else { return }
-        collapseOtherWorkspaces(in: store)
-    }
-
-    /// Collapse every workspace except the current one in `store`'s window sidebar, keeping that one
-    /// expanded and scrolled into view. Store-scoped like `expandAllWorkspaces(in:)`, no-op under the flat flagged list,
-    /// and how `sidebar.collapse` targets a specific (default frontmost) window.
-    func collapseOtherWorkspaces(in store: AppStore) {
-        NotificationCenter.default.post(name: .agtermCollapseWorkspaces, object: store)
-    }
-
-    /// Fold or unfold the CURRENT workspace alone, for the keyless `toggle_workspace_collapse`, its View-menu
-    /// item and its palette row. The per-workspace counterpart of Expand / Collapse Workspaces, which act on
-    /// every row and deliberately keep this one open — so before this there was no built-in way to fold the
-    /// workspace you are in. Needs workspace rows, matching those two and the rows it acts on. Targets what the row
-    /// SHOWS (`isCurrentWorkspaceCollapsed`), not what is persisted: a reveal routinely leaves this workspace
-    /// open on screen while its stored flag still says collapsed, and toggling the stored flag there costs the
-    /// user a keystroke that changes nothing he can see.
-    func toggleActiveWorkspaceCollapse() {
-        guard uiActionsEnabled else { return }
-        guard let store, store.rendersWorkspaceRows(flaggedLayout: GhosttyApp.shared.flaggedViewLayout),
-              let id = store.currentWorkspaceID else { return }
-        setWorkspaceExpanded(id, expanded: store.isCurrentWorkspaceCollapsed, in: store)
-    }
-
-    /// Collapse/expand a SINGLE workspace in `store`'s window sidebar — the shared path for
-    /// `workspace.collapse`/`.expand` and for `toggleActiveWorkspaceCollapse` above (a GUI row click drives
-    /// the outline directly instead). Persists
-    /// `Workspace.isExpanded` DIRECTLY on the store (source of truth for the `collapsed` read-back,
-    /// delta-guarded so it's idempotent), THEN posts a store-scoped notification so that window's Coordinator
-    /// syncs the live outline row and its tracked expansion set. The persist must NOT ride the notification:
-    /// the Coordinator is mounted only while `sidebarVisible`, so with the sidebar hidden a notification-only
-    /// write drops silently and leaves the read-back stale. Mirrors `workspace.focus`/`session.resize`.
-    func setWorkspaceExpanded(_ id: UUID, expanded: Bool, in store: AppStore) {
-        store.setWorkspaceExpanded(id, expanded: expanded)
-        NotificationCenter.default.post(
-            name: .agtermSetWorkspaceExpanded, object: store,
-            userInfo: [WorkspaceSidebar.Coordinator.workspaceIDUserInfoKey: id,
-                       WorkspaceSidebar.Coordinator.expandedUserInfoKey: expanded])
+        guard uiActionsEnabled, let store else { return }
+        if performRemote(.moveSession(sessionID, to: .workspace(workspaceID)), in: store) { return }
+        store.moveSession(sessionID, toWorkspace: workspaceID)
     }
 
     // MARK: - Flagged working-set
@@ -563,6 +552,7 @@ final class AppActions {
     func toggleFlag(_ sessionID: UUID) {
         guard uiActionsEnabled else { return }
         guard let store, let session = store.session(withID: sessionID) else { return }
+        if sendFlag(!session.flagged, forSessions: [sessionID], in: store) { return }
         store.setFlag(!session.flagged, forSession: sessionID)
     }
 
@@ -584,8 +574,12 @@ final class AppActions {
     /// change) and doing nothing when none is. Skips the confirm under an XCUITest launch — a modal hangs it.
     func clearFlags() {
         guard uiActionsEnabled else { return }
-        guard let store, !store.flaggedSessions.isEmpty else { return }
-        if !ContentView.isUITestLaunch, !confirmClearFlags(count: store.flaggedSessions.count) { return }
+        guard let store, store.clearableFlagCount > 0 else { return }
+        if !ContentView.isUITestLaunch, !confirmClearFlags(count: store.clearableFlagCount) { return }
+        if store.marksOnServer {
+            performRemote(.clearFlags, in: store)
+            return
+        }
         store.clearFlags()
     }
 
@@ -604,19 +598,27 @@ final class AppActions {
 
     // MARK: - Windows
 
-    /// Create a fresh window (one default workspace + session) and open it via the scene's window opener,
-    /// the seam the control channel uses. No-op before the scene `.task` wires the opener.
-    ///
-    /// `ignoringModals` skips the frontmost-window modal gate. Creating a window touches no existing
-    /// window's state, so the Dock item passes true — a dashboard or zoom in whatever window happened to be
-    /// last active must not make it inert. Menu bar and palette keep the gate (`.disabled(modalActive)`).
-    func newWindow(ignoringModals: Bool = false) {
-        guard ignoringModals || uiActionsEnabled else { return }
+    /// Create a fresh window (one HOME session, at its root when the frontmost window's active session is a
+    /// top-level one) for the menu bar and palette, which keep the frontmost-window modal gate.
+    func newWindow() {
+        guard uiActionsEnabled else { return }
+        openNewWindow(source: library.activeStore)
+    }
+
+    /// newWindowFromDock skips the modal gate: creating a window touches no existing window's state, so a
+    /// dashboard or zoom in whatever window was last active must not make the Dock item inert. It has no
+    /// source window, so the first shell starts in `workspace 1`.
+    func newWindowFromDock() {
+        openNewWindow(source: nil)
+    }
+
+    /// openNewWindow opens the new window via the scene's window opener, the seam the control channel uses.
+    /// No-op before the scene `.task` wires the opener.
+    private func openNewWindow(source: AppStore?) {
         // `library.newWindow()` persists an open entry, so with no opener the app counts a window that has
         // no NSWindow behind it.
         guard let openWindow else { return }
-        let info = library.newWindow()
-        openWindow(info.id)
+        openWindow(library.newWindow(source: source).id)
     }
 
     /// Surface a window: raise it if already open, else open it. Used by File ▸ Open Window and the palette.
@@ -643,6 +645,7 @@ final class AppActions {
         alert.window.initialFirstResponder = field
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         library.renameWindow(id, to: field.stringValue)
+        NotificationCenter.default.post(name: .agtermWindowCatalogChanged, object: nil)
     }
 
     /// Delete the frontmost window and its sessions: confirms while it still has sessions (the delete ends
@@ -655,6 +658,7 @@ final class AppActions {
         if sessionCount > 0, !confirmDelete(name: window.name, sessionCount: sessionCount) { return }
         WindowRegistry.shared.close(id)
         library.removeWindow(id)
+        NotificationCenter.default.post(name: .agtermWindowCatalogChanged, object: nil)
     }
 
     // MARK: - Inline rename
@@ -713,7 +717,12 @@ final class AppActions {
         guard let store, let session = store.activeSession else { return }
         guard !session.fullOverlayVisible else { return }
         // the deck's `scratchActive` onChange reclaims first responder for the pane, as it does for ⌘J.
-        if session.scratchActive { store.toggleScratch(session.id); return }
+        if session.scratchActive { setScratchShown(false, of: session, in: store); return }
+        let shown = !(session.isSplit && (axis == nil || axis == session.splitAxis))
+        if performRemote(.setSplit(session.id, shown: shown, axis: axis?.rawValue), in: store) { return }
+        let split = ControlRequest(cmd: .sessionSplit, target: session.id.uuidString,
+                                   args: ControlArgs(mode: shown ? "on" : "off", axis: axis?.rawValue))
+        if forwardAttached(split, row: session.id, in: store, action: "Split") { return }
         store.toggleSplit(session.id, axis: axis)
         focusSplitPane(session, wantSplit: session.splitFocused)
     }
@@ -727,7 +736,10 @@ final class AppActions {
         guard uiActionsEnabled else { return }
         guard let store, let session = store.activeSession else { return }
         guard session.hasSplit, !session.fullOverlayVisible else { return }
-        if session.scratchActive { store.toggleScratch(session.id); return }
+        if session.scratchActive { setScratchShown(false, of: session, in: store); return }
+        if performRemote(.closeSplit(session.id), in: store) { return }
+        if forwardAttached(ControlRequest(cmd: .sessionSplitClose, target: session.id.uuidString), row: session.id, in: store,
+                           action: "Close Split") { return }
         store.closeSplit(session.id)
         focusSplitPane(session, wantSplit: false)
     }
@@ -776,6 +788,7 @@ final class AppActions {
     func swapActiveSessionPanes() {
         guard PaletteCommand.swapPanes.isEnabled(in: paletteContext),
               let store, let session = store.activeSession else { return }
+        if performRemote(.swap(session.id), in: store) { return }
         Task { @MainActor in
             _ = await swapSessionPanes(session.id, in: store)
         }
@@ -787,7 +800,7 @@ final class AppActions {
     func toggleScratch() {
         guard uiActionsEnabled else { return }
         guard let store, let session = store.activeSession else { return }
-        store.toggleScratch(session.id)
+        setScratchShown(!session.scratchActive, of: session, in: store)
     }
 
     /// Show/hide the frontmost window's sidebar. The custom split owns visibility (no system toggle), so this
@@ -903,49 +916,33 @@ final class AppActions {
 
     // MARK: - Search (on the surface that opened it)
 
-    /// The search-capable target. A covering SCRATCH wins FIRST, so ⌘F over a scratch never opens the bar on
-    /// the hidden pane beneath — even with key-window focus off the surface (e.g. the sidebar), where
-    /// `focusedSurface()` would fall back to the hidden `activeSurface`. Else the focused surface IFF
-    /// searchable, else the active session's focused pane. Full overlay and quick terminal are unsearchable
-    /// (blocked by `coverHidesActiveSession`); a FLOATING overlay leaves the pane visible, so it targets it.
+    /// searchTarget is the surface ⌘F searches once no cover owns the key (`coverTakesSearch`): the scratch first, so
+    /// its bar never opens on the hidden pane beneath even with focus off the surface, as on the sidebar, where
+    /// `focusedSurface()` falls back to the hidden `activeSurface`; else the focused surface when searchable, else
+    /// the active session's focused pane.
     private func searchTarget() -> GhosttySurfaceView? {
-        if let session = store?.activeSession, session.scratchActive, !session.coverOverlayVisible {
+        if let session = store?.activeSession, session.scratchActive {
             return session.topmostSurface as? GhosttySurfaceView
         }
-        // the focused pane hidden under its OWN overlay has no searchable target: the overlay is unsearchable
-        // and returning the pane would strand the bar over it. The sibling pane keeps its own ⌘F once focused.
-        // AFTER the scratch rung on purpose: the scratch covers the pane overlays too, and it IS searchable.
-        if store?.activeSession?.focusedOverlayPane != nil { return nil }
         if let view = focusedSurface(), view.isSearchable { return view }
         return store?.activeSession?.activeSurface as? GhosttySurfaceView
     }
 
-    /// Whether a SESSION-WIDE cover BLOCKS ⌘F — the frontmost quick terminal or the active session's FULL
-    /// overlay, neither searchable, so the bar would strand over a hidden pane. The scratch IS searchable, so
-    /// it never blocks and ⌘F opens the bar over it; the ⌘F-again CLOSE runs regardless. A covering PANE
-    /// overlay is NOT a term here — `searchTarget` owns that rung, in the one order that gets the
-    /// scratch-above-a-pane-overlay case right; duplicating it here would block ⌘F on the searchable scratch.
-    private var coverHidesActiveSession: Bool {
-        if quickTerminal.holdsKey { return true }
-        guard let session = store?.activeSession else { return false }
-        // a FLOATING overlay leaves the session visible, so only a FULL overlay hides it (and is not searchable).
-        return session.fullOverlayVisible
-    }
-
     /// Toggle the search bar for the active session; shared by the Find menu item, the palette, and ⌘F.
+    /// A cover on top takes ⌘F first (`coverTakesSearch`), so the terminal behind it never opens or closes its bar.
     /// CLOSE: `end_search` DIRECTLY to the pinned `searchSurface` (the surface that opened search) so the END
     /// callback clears the fields and refocuses — never a re-resolved target or a `start_search` round-trip,
     /// which on a split with focus moved to the OTHER pane puts that pane into search mode while
-    /// `onSearchStart` closes only the pinned owner, stranding it. OPEN: no-op with no searchable surface or
-    /// behind a cover, else `start_search` on the search target, whose `onSearchStart` opens and pins the bar.
+    /// `onSearchStart` closes only the pinned owner, stranding it. OPEN: `start_search` on the search target,
+    /// whose `onSearchStart` opens and pins the bar.
     func toggleSearch() {
         guard !pickActive(for: library.activeWindowID) else { return }
+        if coverTakesSearch() { return }
         if store?.activeSession?.searchActive == true {
             (store?.activeSession?.searchSurface as? GhosttySurfaceView)?.endSearch()
             return
         }
-        guard !terminalZoomActive else { return }
-        guard let target = searchTarget(), !coverHidesActiveSession else { return }
+        guard !terminalZoomActive, let target = searchTarget() else { return }
         target.startSearch()
     }
 

@@ -11,21 +11,28 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  UPSTREAM_BASE_TAG: "v0.39.1"
-  UPSTREAM_BASE_COMMIT: "405911244e469f8bf3dcce0509f4bc2f3a3f3328"
+  UPSTREAM_BASE_TAG: "v0.44.1"
+  UPSTREAM_BASE_COMMIT: "f37a8a2fcc01a626bed2c114a590bb97ced8d328"
   SWIFTLINT_VERSION: "0.65.0"
   SWIFTLINT_SHA256: "79306a34e5c7cc55a220cd108cbb861dcad5f10138dcdf261e2624ae8b0a486b"
   LINUX_SOURCEKIT_LIB_PATH: "/usr/lib/libsourcekitdInProc.so"
-  ZIG_SHA256: "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+  ZIG_SHA256: "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+
+permissions:
+  contents: read
 
 jobs:
   changes:
     name: Detect changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       swift: ${{ steps.filter.outputs.swift }}
       cookbook: ${{ steps.filter.outputs.cookbook }}
+      aur: ${{ steps.filter.outputs.aur }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
@@ -53,6 +60,44 @@ jobs:
             cookbook:
               - "cookbook/**"
               - ".github/workflows/ci.yml"
+            aur:
+              - "packaging/aur/**"
+              - "scripts/*aur*"
+              - "scripts/verify-linux-packages.sh"
+              - "scripts/verify-published-linux-release.sh"
+              - "scripts/test-linux-ui.sh"
+              - "agterm-linux/tests/gl_teardown_exit_test.py"
+              - ".github/workflows/publish-aur.yml"
+              - ".github/workflows/release-linux.yml"
+              - ".github/workflows/ci.yml"
+
+  test-aur-package:
+    name: Validate AUR package in Arch
+    needs: changes
+    if: needs.changes.outputs.aur == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build, install, and exercise the release in clean Arch
+        run: scripts/test-aur-package.sh
+      - name: Build and test the direct-release Arch artifact from local sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -n 's/^pkgver=//p' packaging/aur/PKGBUILD)"
+          gh release download "linux-v$version" --repo melonamin/agterm-linux \
+            --pattern "agterm-linux-v${version}-*" --dir dist-linux
+          scripts/test-aur-package.sh "$version" dist-linux
+      - name: Upload Arch diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: aur-ui-diagnostics
+          path: artifacts/aur
+          if-no-files-found: warn
 
   test-linux:
     name: Unit tests (Linux)
@@ -69,10 +114,10 @@ jobs:
           fetch-tags: true
       - name: Trust checkout directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Install test shell
+      - name: Install test shells and hook dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ripgrep zsh fish
+          apt-get install -y --no-install-recommends jq ripgrep zsh fish csh tcsh
       - name: Materialize and verify upstream boundary tag
         run: |
           git tag --force "$UPSTREAM_BASE_TAG" "$UPSTREAM_BASE_COMMIT"
@@ -134,9 +179,11 @@ jobs:
     needs: [changes, test-linux, lint-linux]
     if: needs.changes.outputs.swift == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    # Compile-check the GTK port. The official Swift image carries the toolchain; apt adds GTK4,
-    # libadwaita, GL deps, and zig builds libghostty.
+    # A cold Ghostty/Swift build takes about 24 minutes before the 72-scenario UI suite.
+    # Keep headroom for both on a hosted runner, including runtime-cache misses.
+    timeout-minutes: 75
+    # The official Swift image carries the toolchain; apt adds GTK4, libadwaita and GL deps,
+    # and pinned Zig 0.17 builds libghostty and zmx.
     container: swift:6.3.2-noble
     steps:
       - uses: actions/checkout@v7
@@ -149,14 +196,15 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libepoxy-dev librsvg2-common pkg-config git curl ca-certificates xz-utils ncurses-bin \
-            ripgrep zsh fish gcc file at-spi2-core dbus-x11 gir1.2-atspi-2.0 openbox python3-gi xdotool xvfb xauth x11-xkb-utils ibus ibus-gtk4 \
+            libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libepoxy-dev librsvg2-common webp-pixbuf-loader pkg-config git curl ca-certificates xz-utils ncurses-bin \
+            jq ripgrep zsh fish csh tcsh gcc file at-spi2-core dbus-x11 gir1.2-atspi-2.0 openbox python3-gi xdotool xvfb xauth x11-xkb-utils ibus ibus-gtk4 \
             libatk-bridge2.0-0 libgl1-mesa-dri libegl-mesa0 mesa-utils
           curl -fsSLo /tmp/zig.tar.xz \
-            https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz
+            https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
           echo "${ZIG_SHA256}  /tmp/zig.tar.xz" | sha256sum --check
           tar -xJf /tmp/zig.tar.xz -C /opt
-          echo "/opt/zig-x86_64-linux-0.16.0" >> "$GITHUB_PATH"
+          echo "/opt/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
+          echo "GHOSTTY_ZIG=/opt/zig-x86_64-linux-0.17.0/zig" >> "$GITHUB_ENV"
       - name: Materialize and verify upstream boundary tag
         run: |
           git tag --force "$UPSTREAM_BASE_TAG" "$UPSTREAM_BASE_COMMIT"
@@ -195,6 +243,16 @@ jobs:
         run: scripts/verify-linux-vendor-cache.sh agterm-linux/vendor/ghostty
       - name: Verify built zmx cache
         run: scripts/verify-linux-zmx-cache.sh agterm-linux/vendor/zmx
+
+      - name: Exercise headless server lifecycle with bundled runtimes
+        working-directory: agtermCore
+        env:
+          AGTERM_REQUIRE_ZMX: "1"
+          AGTERM_REQUIRE_FISH: "1"
+        run: |
+          export AGTERM_ZMX_BIN="$GITHUB_WORKSPACE/agterm-linux/vendor/zmx/zmx"
+          export AGTERM_SHELL_INTEGRATION="$GITHUB_WORKSPACE/agterm-linux/vendor/ghostty/share/ghostty/shell-integration"
+          swift test --filter ServerLifecycleTests
       - name: swift test (agterm-linux)
         working-directory: agterm-linux
         run: swift test
@@ -260,6 +318,9 @@ jobs:
                 echo "::error::$name README is missing the '$h' heading"; fail=1
               fi
             done
+            if ! grep -qE '^Author: \[@[A-Za-z0-9-]+\]\(https://github\.com/[A-Za-z0-9-]+\)' "$d/README.md"; then
+              echo "::error::$name README has no 'Author: [@login](https://github.com/login)' line"; fail=1
+            fi
           done
 
           # every script carries a shebang

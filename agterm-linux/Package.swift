@@ -24,6 +24,9 @@ if !home.isEmpty && FileManager.default.fileExists(atPath: "\(home)/.local/lib")
         "-lwebkitgtk-6.0",
         "-ljavascriptcoregtk-6.0",
     ])
+    if FileManager.default.fileExists(atPath: "\(home)/.local/lib/libsoup-3.0.so") {
+        extraLinkerFlags.append("-lsoup-3.0")
+    }
 }
 let targetSwiftSettings: [SwiftSetting] = cIncludePaths.map { .unsafeFlags(["-Xcc", "-I\($0)"]) }
 
@@ -56,7 +59,7 @@ let package = Package(
                 "LinuxIntegrations",
                 .product(name: "agtermCore", package: "agtermCore"),
             ],
-            resources: [.copy("Resources/hud"), .copy("Resources/markdown")],
+            resources: [.copy("Resources/hud")],
             swiftSettings: targetSwiftSettings,
             linkerSettings: [ .unsafeFlags(extraLinkerFlags) ]
         ),

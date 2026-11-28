@@ -8,15 +8,17 @@ import SwiftUI
 /// carries the per-window plumbing: persisting/restoring the frame, reporting frontmost (key/main) and close
 /// (`willClose`) to the `WindowLibrary`, and registering the `NSWindow` in `WindowRegistry`.
 struct WindowAccessor: NSViewRepresentable {
-    /// The OS window title, written on every change.
+    /// The OS window title; rapid changes are coalesced, see setTitle.
     let titleToken: String
     let windowID: WindowInfo.ID
     let library: WindowLibrary
     let store: AppStore
     let captureOnExit: AppDelegate.ExitCapture?
+    let reopenWindow: @MainActor (WindowInfo.ID) -> Void
 
     func makeNSView(context _: Context) -> TitleProbeView {
-        TitleProbeView(windowID: windowID, library: library, store: store, captureOnExit: captureOnExit)
+        TitleProbeView(windowID: windowID, library: library, store: store, captureOnExit: captureOnExit,
+                       reopenWindow: reopenWindow)
     }
 
     func updateNSView(_ nsView: TitleProbeView, context _: Context) {
@@ -28,6 +30,7 @@ struct WindowAccessor: NSViewRepresentable {
         private let library: WindowLibrary
         private let store: AppStore
         private let captureOnExit: AppDelegate.ExitCapture?
+        private let reopenWindow: @MainActor (WindowInfo.ID) -> Void
 
         /// Observer tokens: AppKit rebuilds the titlebar subviews on key/fullscreen, so the blend re-applies.
         nonisolated(unsafe) private var titlebarObservers: [NSObjectProtocol] = []
@@ -39,11 +42,12 @@ struct WindowAccessor: NSViewRepresentable {
         private var closeProxy: WindowCloseDelegateProxy?
 
         init(windowID: WindowInfo.ID, library: WindowLibrary, store: AppStore,
-             captureOnExit: AppDelegate.ExitCapture? = nil) {
+             captureOnExit: AppDelegate.ExitCapture? = nil, reopenWindow: @escaping @MainActor (WindowInfo.ID) -> Void = { _ in }) {
             self.windowID = windowID
             self.library = library
             self.store = store
             self.captureOnExit = captureOnExit
+            self.reopenWindow = reopenWindow
             super.init(frame: .zero)
         }
 
@@ -54,12 +58,32 @@ struct WindowAccessor: NSViewRepresentable {
         /// XCUITest title-matching, but hidden via titleVisibility — the custom header draws the visible one.
         private var latestTitle = ""
 
+        /// The OS title is hidden yet each write still runs AppKit's title machinery, about 1.3 ms, so an
+        /// animated OSC title lands at most once per interval and a trailing write carries the final value.
+        private static let titleWriteInterval: Duration = .milliseconds(500)
+        private var lastTitleWrite: ContinuousClock.Instant?
+        private var pendingTitleWrite: Task<Void, Never>?
+
         /// Writes the title and nothing else: an animated OSC title ticks this many times a second, and the
         /// blend's other inputs reach `applyTitlebarBlend` through attach and the notifications below (#516).
         func setTitle(_ title: String) {
             latestTitle = title
-            guard let window, window.title != title else { return }
-            window.title = title
+            guard window != nil, pendingTitleWrite == nil else { return }
+            guard let last = lastTitleWrite, ContinuousClock.now - last < Self.titleWriteInterval else {
+                writeTitle()
+                return
+            }
+            pendingTitleWrite = Task { [weak self] in
+                try? await Task.sleep(until: last + Self.titleWriteInterval)
+                self?.writeTitle()
+            }
+        }
+
+        private func writeTitle() {
+            pendingTitleWrite = nil
+            guard let window, window.title != latestTitle else { return }
+            lastTitleWrite = .now
+            window.title = latestTitle
         }
 
         override func viewDidMoveToWindow() {
@@ -105,6 +129,7 @@ struct WindowAccessor: NSViewRepresentable {
             }
             // register the NSWindow so the app raises this id's window (dedup) instead of spawning a second.
             WindowRegistry.shared.register(windowID, window: window)
+            LaunchTrace.shared.mark(.windowRegistered)
             ensureCloseProxy(on: window)
             applyTitlebarBlend(window)
             // the private titlebar subviews may not exist yet / get rebuilt after layout — re-apply the
@@ -128,7 +153,8 @@ struct WindowAccessor: NSViewRepresentable {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, let window = self.window else { return }
                         self.applyTitlebarBlend(window)
-                        if becameFrontmost { self.reportFrontmost(windowID) }
+                        // a retired launch window still keys while SwiftUI closes it; its id lives in another window
+                        if becameFrontmost, !WindowRegistry.shared.isRetired(window) { self.reportFrontmost(windowID) }
                     }
                 }
                 titlebarObservers.append(token)
@@ -137,8 +163,11 @@ struct WindowAccessor: NSViewRepresentable {
             // `self` — the view deallocates as the window closes, so a `[weak self]` hop would no-op.
             let closeToken = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [library, store, windowID, captureOnExit, weak window] _ in
+            ) { [library, store, windowID, captureOnExit, reopenWindow, weak window] _ in
                 MainActor.assumeIsolated {
+                    if let window, Self.handOffLaunchWindow(window, windowID: windowID, library: library, reopen: reopenWindow) {
+                        return
+                    }
                     // persist the final frame (keyed by its id) so an in-session reopen or a restart restores
                     // size/position; SwiftUI's own index-based autosave can't.
                     if let window {
@@ -183,6 +212,8 @@ struct WindowAccessor: NSViewRepresentable {
                         session.discardInfo()
                     }
                     library.closeWindow(windowID)
+                    // the unregister above refreshed window.list while the store was still open
+                    NotificationCenter.default.post(name: .agtermWindowCatalogChanged, object: nil)
                     // the quick-terminal panel belongs to no window, so nothing above tore it down. Usually
                     // moot — an empty open set terminates the app — but a cancelled quit prompt leaves agterm
                     // running with no window, where `canShow` refuses a NEW show while a panel already up
@@ -219,7 +250,11 @@ struct WindowAccessor: NSViewRepresentable {
             // automation has nothing to hit. bring it forward un-minimized, re-asserted next tick because
             // state restoration can re-apply the miniaturized state right after the view attaches.
             bringForward(window)
-            DispatchQueue.main.async { [weak self] in self?.bringForward(window) }
+            DispatchQueue.main.async { [weak self, windowID] in
+                guard let self else { return }
+                self.bringForward(window)
+                WindowRegistry.shared.markPresented(windowID, window: window)
+            }
             scheduleUITestWindowForward(window)
             // a reopened/raised window can become key DURING creation, before these observers exist, missing
             // that initial didBecomeKey. report frontmost so the palette/session switcher route to THIS window.
@@ -255,6 +290,7 @@ struct WindowAccessor: NSViewRepresentable {
         }
 
         private func bringForward(_ window: NSWindow) {
+            guard !WindowRegistry.shared.isRetired(window) else { return }
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
         }
@@ -287,6 +323,22 @@ struct WindowAccessor: NSViewRepresentable {
                                                        min: WindowGeometry.Size(window.minSize),
                                                        displayFrame: displayFrame)
             return constrained.nsRect
+        }
+
+        /// handOffLaunchWindow keeps a window open across a cold launch by URL or document: SwiftUI closes its launch
+        /// window inside that open event, before launch finishes, and only the window's host goes away. The same
+        /// id reopens with its store and surfaces; the dead host's later closes are ignored.
+        private static func handOffLaunchWindow(_ window: NSWindow, windowID: WindowInfo.ID, library: WindowLibrary,
+                                                reopen: @escaping @MainActor (WindowInfo.ID) -> Void) -> Bool {
+            if WindowRegistry.shared.isRetired(window) { return true }
+            guard LaunchHandoff.isHandoff(event: NSAppleEventManager.shared().currentAppleEvent,
+                                          launchFinished: AppDelegate.launchFinished) else { return false }
+            WindowRegistry.shared.retire(windowID, window: window)
+            DispatchQueue.main.async {
+                guard library.isOpen(windowID), !library.isTerminating else { return }
+                reopen(windowID)
+            }
+            return true
         }
 
         /// Installs (or re-asserts) the confirm-before-close proxy as the window's delegate, chaining to

@@ -12,7 +12,7 @@ public struct ControlEventReadOptions: Equatable, Sendable {
 }
 
 /// Parsed binary control mode with the shared default/toggle semantics used by mode-bearing commands.
-public enum ControlToggleMode: Equatable, Sendable {
+public enum ControlToggleMode: String, Codable, Equatable, Sendable {
     case on
     case off
     case toggle
@@ -82,6 +82,22 @@ public enum ControlSidebarViewMode: Equatable, Sendable {
         switch mode ?? "toggle" {
         case "tree": return .tree
         case "flagged": return .flagged
+        case "toggle": return .toggle
+        default: return nil
+        }
+    }
+}
+
+/// Parsed density for `sidebar.density`; an omitted mode is `toggle`.
+public enum ControlSidebarDensityMode: Equatable, Sendable {
+    case standard
+    case compact
+    case toggle
+
+    public static func parse(_ mode: String?) -> ControlSidebarDensityMode? {
+        switch mode ?? "toggle" {
+        case SidebarDensity.standard.rawValue: return .standard
+        case SidebarDensity.compact.rawValue: return .compact
         case "toggle": return .toggle
         default: return nil
         }
@@ -224,6 +240,13 @@ public struct ControlSessionCreateOptions: Equatable, Sendable {
     }
 }
 
+/// ControlAttachWorkspace is the workspace a `zmx.attach` row goes into instead of the window's current one:
+/// `id` takes an id, unique prefix or `active`; `name` an exact sidebar name, created when `create` is set.
+public enum ControlAttachWorkspace: Equatable, Sendable {
+    case id(String)
+    case name(String, create: Bool)
+}
+
 /// Parsed `session.status` payload. Sound validation and playback stay host-side; the dispatcher
 /// hex-validates the per-call `#rrggbb` `color`, and both overrides thread onto the ephemeral
 /// `AgentIndicator`.
@@ -244,10 +267,12 @@ public struct ControlSessionStatusUpdate: Equatable, Sendable {
     /// app-side. A resolved token OVERRIDES the stale role `pane` (a promoted-then-re-split pane, #199);
     /// nil/empty/unknown falls back to `pane`.
     public let paneID: String?
+    /// `ifIdle` applies the write only while the session's status is idle; otherwise it is an ok no-op.
+    public let ifIdle: Bool
 
     public init(status: AgentStatus, blink: Bool?, autoReset: Bool?, sound: String?,
                 color: String? = nil, shape: StatusShape? = nil,
-                pane: StatusPane? = nil, paneID: String? = nil) {
+                pane: StatusPane? = nil, paneID: String? = nil, ifIdle: Bool = false) {
         self.status = status
         self.blink = blink
         self.autoReset = autoReset
@@ -256,6 +281,7 @@ public struct ControlSessionStatusUpdate: Equatable, Sendable {
         self.shape = shape
         self.pane = pane
         self.paneID = paneID
+        self.ifIdle = ifIdle
     }
 }
 
@@ -307,8 +333,13 @@ public struct ControlSessionRestoreUpdate: Equatable, Sendable {
 /// ControlTintUpdate is a parsed `session.tint`/`workspace.tint` request: a color with optional parts, or a
 /// clear.
 public enum ControlTintUpdate: Equatable, Sendable {
-    case set(TintColor, parts: Set<TintPart>?)
+    case set(TintValue, parts: Set<TintPart>?)
     case clear
+
+    /// set builds a palette-name update.
+    public static func set(_ color: TintColor, parts: Set<TintPart>?) -> ControlTintUpdate {
+        .set(.named(color), parts: parts)
+    }
 
     /// resolved is the tint this update leaves on a row that has `current`: a set without parts keeps the
     /// row's own parts, starting at the icon.

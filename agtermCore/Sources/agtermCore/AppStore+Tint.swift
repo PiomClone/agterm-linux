@@ -17,7 +17,7 @@ extension AppStore {
     /// setTint replaces a workspace's own tint (nil clears) and persists, with the session form's no-op rule.
     @discardableResult
     public func setTint(_ tint: SidebarTint?, forWorkspace id: UUID) -> Bool {
-        guard let index = workspaces.firstIndex(where: { $0.id == id }), workspaces[index].tint != tint else {
+        guard let index = namedWorkspaceIndex(of: id), workspaces[index].tint != tint else {
             return false
         }
         workspaces[index].tint = tint
@@ -30,6 +30,12 @@ extension AppStore {
     /// parts and starting an untinted one on the icon. One save for the whole batch.
     public func setTintColor(_ color: TintColor?, forSessions ids: [UUID]) {
         applyTints(ids) { SidebarTint.recolor($0, to: color) }
+    }
+
+    /// setTintColor is the named form's batch rule for any color value, with untinted rows starting on
+    /// `placement`.
+    public func setTintColor(_ color: TintValue, forSessions ids: [UUID], startingOn placement: Set<TintPart> = [.icon]) {
+        applyTints(ids) { SidebarTint.recolor($0, to: color, startingOn: placement) }
     }
 
     /// setTintParts shows each tinted session's own color on `parts`. An untinted session is left alone, so

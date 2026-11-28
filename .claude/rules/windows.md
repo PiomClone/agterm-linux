@@ -30,11 +30,16 @@ session drag are out of scope.
 
 ## Model and persistence
 
+- A window's `WindowInfo.source` names the agterm-server or the Mac window (`originWindow`) it mirrors
+  (`WindowSource`); nil is this Mac's own tree. One is raised by host plus origin window, never opened twice.
+  A remote window is never seeded and saves no rows: its store loads empty with its saved
+  `RemoteWindowViewState` and is filled from the catalog (`WindowLibrary+Remote`, `control-api.md`).
 - Host-free `WindowLibrary` owns ordered `WindowInfo` values, live stores, and `frontmostWindowID`.
   Use `WindowInfo`, not `Window`, to avoid framework name collisions. `WindowsIndex` has its own version,
   independent of `Snapshot.version`; `WindowEntry` stores ID, name, and open state.
 - A window is open when its store is loaded. `loadStore` lazily caches `windows/<id>.json`; `newWindow`
-  seeds workspace 1 and a `$HOME` session. Keep at least one library entry. `openIDs` drives relaunch.
+  seeds a root and a `$HOME` session, in the root when the source window's selected session is a root session and in
+  workspace 1 otherwise; the Dock menu passes no source and a remote source counts as none. Keep at least one library entry. `openIDs` drives relaunch.
   `applyInactiveWindowSidebarHiding` shows the active sidebar and hides other windows' sidebars.
 - `closeWindow` that empties the open set pins `frontmostWindowID` to the closing window.
   The persisted index then has no open entries, so the next launch takes reopen's never-windowless
@@ -49,10 +54,13 @@ session drag are out of scope.
   arming a Live reset. It does not recover a crash with no later write: a valid index that names no
   entry for a window still short-circuits bootstrap past the orphan scan, which stays index-loss only
   because scanning after a clean load can resurrect a window whose snapshot removal failed.
+- A failed `windows/<id>.json` write sets that store's `AppStore.snapshotUnsaved`, reported by its
+  window's tree and cleared by the next snapshot write that lands. The failure logs through `NSLog`:
+  `agtermCore` imports no `os`, since the agterm-linux fork builds it on Linux.
 - Bootstrap never throws. Load a valid index; otherwise recover every UUID-named per-window file before
   considering legacy migration or an empty seed. Recovered files are appended before `loadStore`, named
-  `window N`, all opened, and the first made frontmost. Missing/corrupt window snapshots open with a
-  default workspace/session. The library is never empty after launch.
+  `window N`, all opened, and the first made frontmost. Missing/corrupt window snapshots open as an
+  empty tree. The library is never empty after launch.
 
 ## Scene lifecycle
 
@@ -63,8 +71,9 @@ session drag are out of scope.
   `hasReopened`.
 - Do not use `.restorationBehavior`; it requires macOS 15, the floor is 14, and `SceneBuilder` rejects
   availability conditionals without an `AnyScene` eraser. Deduplicate by ID on both systems.
-- `TitleProbeView` sets `frameAutosaveName("agterm-window-<id>")`, reports key/main changes, and on close
-  tears down surfaces before `closeWindow`.
+- `TitleProbeView` persists the frame under the window UUID in `UserDefaults` on close and restores it
+  once on attach (SwiftUI's index-based autosave overrides `frameAutosaveName`), reports key/main
+  changes, and on close tears down surfaces before `closeWindow`.
   An app-exit close captures foreground commands first, while those surfaces are still alive; see
   [[settings]] for that contract.
 - `AppActions`, commands, palette construction, `ControlServer`, `SettingsModel`, and `SessionSwitcher`
@@ -74,16 +83,22 @@ session drag are out of scope.
   Selection and font use a roughly 0.3-second `Debouncer`; structural mutations save synchronously and
   cancel pending saves.
 - Quit uses `applicationShouldTerminate` and a warning alert with host-free `openCounts` and
-  `QuitPrompt.message`. Skip it for system shutdown/restart/logout, no open windows, XCUITest, or an
-  unwired library during the first roughly four seconds. The system-quit policy is host-free in
+  `QuitPrompt.message`, which takes the launch decision's active restore mode:
+  Live drops the shell clause and promises no reattachment.
+  Skip it for system shutdown/restart/logout, no open windows, XCUITest, or an unwired library during
+  the first roughly four seconds. The system-quit policy is host-free in
   `QuitReason.isSystemQuit(reasonTypeCode:)` and covered by `QuitReasonTests`.
-  The macOS host must read the Apple Event attribute with `kAEQuitReason` and pass only its plain `UInt32`
-  type code into the host-free core.
-  `AEKeyword("why?")` resolves to `UInt32.init?(String)` and is always nil.
+  The macOS host reads the Apple Event attribute with `kAEQuitReason` and passes only its plain `UInt32`
+  type code into core. `AEKeyword("why?")` resolves to `UInt32.init?(String)` and is always nil.
   The reason is an attribute, not a param, despite `AERegistry.h` calling it a parameter: loginwindow
   writes it with `AEPutAttributePtr`. Never switch that read to `paramDescriptor`.
   The GUI-only prompt is keep-in-sync exempt and manually verified.
 - The window-close sheet takes its text from `QuitPrompt.windowCloseMessage` under the same mode rule.
+- Sparkle's Install and Relaunch quits through the same path with no quit reason. After the system-quit and Live-reset
+  guards, `UpdateFlow.quitAlert` picks "Restart to update?" (Restart / Later) once `updaterWillRelaunchApplication` has
+  fired; the mark outlives Later, since Sparkle's retry does not announce again, and clears at the cycle's end or abort.
+  `QuitPrompt.restartMessage` words it from `WindowLibrary.restartCounts` (this Mac's terminal rows; pages excluded)
+  and says to reopen with the same `AGTERM_STATE_DIR` when one is set, since Sparkle's relaunch drops it.
 - A confirmed Live sessions reset (`LiveResetCoordinator.pending`) skips the quit alert, since its own
   dialog or `zmx.reset --force` was the confirmation. `AppDelegate.exitFlush` fixes the order: capture,
   finalize pending closes, then the CHECKED save; only a fully saved snapshot arms the marker and the
@@ -125,7 +140,7 @@ session drag are out of scope.
   split, scratch, and overlay with `deckInteractive && isActive && !quickTerminal.holdsKey`. Read `holdsKey`,
   never `isVisible`: the predicate is app-level, so it inerts EVERY window, and a PINNED panel (a control
   `quick show`) stays on screen after agterm loses key. Gating on visibility there makes
-  `TerminalView.updateNSView` revoke first responder in every window on the next SwiftUI update, so the user
+  `TerminalSurfaceHost.updateNSView` revoke first responder in every window on the next SwiftUI update, so the user
   clicks into a terminal, types, and loses the keyboard again at the next title or status change. The same
   distinction governs `focusActiveSession`, `focusSplitPane`, the scratch's `suppressAutoFocus`,
   `coverHidesActiveSession` and the Command-W rungs. `holdsKey` follows the panel's own
@@ -153,10 +168,12 @@ session drag are out of scope.
 - `window.zoom` uses `NSWindow.zoom`: visible-frame maximize, not native fullscreen. The control toggle
   requires an open window. Read back `isZoomed` on `window.list`.
 - `WindowControlArea` handles titlebar dragging and double-click because SwiftUI titlebar views do not
-  receive native handling. Set `mouseDownCanMoveWindow = false`; double-click reads live
-  `AppleActionOnDoubleClick`: Zoom/Fill zooms, Minimize miniaturizes, Do Nothing does nothing, and an absent
-  key defaults to Zoom. `AGTERM_UITEST_DOUBLECLICK_ACTION` overrides via environment because launch
-  arguments hit FB11763863. Decorative titlebar regions disable hit testing; buttons remain above them.
+  receive native handling. Keep `mouseDownCanMoveWindow = false` and the hit-testable background shape;
+  the flag alone does not exclude the header from the window server's title-bar drag region (#856).
+  Double-click reads live `AppleActionOnDoubleClick`: Zoom/Fill zooms, Minimize miniaturizes,
+  Do Nothing does nothing, and an absent key defaults to Zoom.
+  `AGTERM_UITEST_DOUBLECLICK_ACTION` overrides via environment because launch arguments hit FB11763863.
+  Decorative titlebar regions disable hit testing; buttons remain above them.
 - `window.fullscreen` uses `toggleFullScreen`, a distinct native Space. GUI surfaces are the palette,
   `BuiltinAction.toggleFullscreen` with Ctrl-Command-F through the key monitor, AppKit's own injected
   View menu item, and the green button. Control resolves an open ID; read back the `.fullScreen` style mask.
@@ -203,16 +220,49 @@ session drag are out of scope.
 - `agterm-session-host` is a persistent responsibility root for Live daemons in one state directory.
   Reuse it across app restarts; host death leaves its panes orphaned and later panes can start a
   replacement host.
+- Each helper build and login session has its own host endpoint, `session-host-<key>` under the zmx socket
+  directory: the key is the first 12 hex digits of the helper image's `LC_UUID` plus the audit session id
+  (`agterm-session-host key`). An update or a forced logout therefore starts a new host for new panes
+  (#971), and the old one stays the root of its existing daemons, since responsibility cannot be moved.
+  The fixed `session-host` directory is a build predating keys; it is never served again.
+- On macOS 27 and later the client starts the host as a launchd job in `gui/<uid>` (`HostJob`), so the host
+  and its daemons get a coalition of their own. A spawned host stays in the coalition of the agterm that
+  started it, and loginwindow force-quitting a program BTM disallows in the background ends that whole
+  coalition, live panes included (#985). Responsibility disclaim does not change the coalition.
+  Each attempt has a unique label, `<bundleID>.session-host.<key>.<nonce>`, and a 0600 plist removed once
+  bootstrap returns. The host takes the key and label as arguments, exits when either is not its own, and
+  tries to boot out its label after serving ends, including on error.
+  A job host ends with the GUI login session, so the forced-logout case above applies to a spawned host only.
+  A definite bootstrap failure falls back to the disclaimed spawn, which keeps the shared coalition;
+  a timed-out one never starts a second host. Older macOS keeps the spawn.
+- A host whose panes are gone is retired, never killed: after every launch's reap `HostRetirer` runs
+  `agterm-session-host stop <dir>` off the main thread, which asks every other endpoint to stop and a host
+  refuses while it roots a live daemon. Reset Live Sessions… moves panes off an earlier host (`staleHost`),
+  and the relaunch's retirement then ends it. The stop client (`ClientConnector.stopExisting`) checks the
+  host's socket credentials, pid, hello and self-responsibility but never its image; pane creation keeps
+  the image check.
+- The app finds hosts from their pidfiles (`LiveAttributionProbe.publishedHost`): a pid counts when its
+  process started no later than the pidfile was last written. The executable path is no test after an
+  update. Measured: `proc_pidpath` keeps the old path when a new file lands there, names the moved path
+  when the old bundle is moved aside, and fails when nothing is left at the path.
+  The current key comes from running the bundled helper's `key`, cached by file identity
+  (`HelperEndpointKey`); when it cannot be read, no pane is called stale.
 - Keep all `responsibility_*` SPI lookups in the `AgtermResponsibility` target.
   If the SPI is unavailable, panes fall back to bare attach.
 - `SessionHostTrampoline` owns the `forkpty` child path through `execve`; no Swift runs there.
+- The host creates a pane's daemon with `zmx attach --detached NAME [payload]`, spawned on a PTY at the pane's
+  size, and answers once the creator exits and the daemon's host-rooted child is live; a daemon gone by then
+  fails the request at once, since the serial host would otherwise hold every queued pane to its deadline.
+  A payload runs under `ZMX_HOLD_UNTIL_ATTACH` (`Host.Configuration`, 5 s): it stays parked before `exec` until
+  the pane's own attach leads, so its startup terminal queries (codex's OSC 10/11 and CPR) reach the pane's
+  terminal, and a bound expiry starts it unattached. A plain shell is not held, so its startup overlaps the
+  attach. zmx patch `0013` owns the hold.
 - The host answers one client at a time.
   A connected client waits up to 30 seconds for its turn before falling back to a bare attach,
   so a long enough queue of creations still yields an `app` pane.
 - After a confirmed or uncertain creation, a `session new --command` pane (`client NAME --ends-pane`)
-  attaches with a "session is gone" guard in place of its payload (`Client.attachArgv`): a command that
-  ended during the handoff ends the pane instead of leaving a login shell, and its output is lost
-  (`docs/backlog/fast-live-command-loses-output-in-host-handoff.md`). A replay, a restart and a plain shell
+  attaches with a "session is gone" guard in place of its payload (`Client.attachArgv`): a command whose
+  daemon is gone by then ends the pane instead of leaving a login shell. A replay, a restart and a plain shell
   attach bare, which recreates their shell.
 - Fresh shells and Re-run never stop a live host.
 - The host's files live under `/tmp`, where macOS deletes a regular file after three days untouched
@@ -221,27 +271,44 @@ session drag are out of scope.
   hold the host's pid.
   A deleted lock or log cannot be brought back, and a host started by an older build does none of this
   until it is replaced.
+
 ## Attachment and cache
 
 - `window.new` is not ready when its store becomes open. Its `NSWindow` registers only after store
   resolution, a second render, and `viewDidMoveToWindow`. Poll `WindowRegistry.isRegistered`; selection
   waits for both open and registered. Never gate NSWindow work on `isOpen` alone.
 - `window.list` is served from `cachedWindowNodes`. Registration and unregistration post
-  `.agtermWindowAttachmentChanged`; observe it on `.main`, not synchronously, because unregister precedes
-  `closeWindow` and an immediate refresh captures `open: true` without geometry.
-- Refresh on every command, frontmost change, sidebar visibility change, attachment, and NSWindow
-  move/resize/fullscreen/minimize transitions. Ignore notification payloads: carrying non-Sendable
+  `.agtermWindowAttachmentChanged`. A `.main` observer runs inline for a main-thread post, so the close
+  handler's unregister refresh captures `open: true` without geometry; its `.agtermWindowCatalogChanged`
+  post after `closeWindow` replaces that node.
+- Refresh after main-actor dispatch except `events.read` and `msg.read`, frontmost change, sidebar
+  visibility change, attachment, NSWindow move/resize/fullscreen/minimize transitions, and
+  `.agtermWindowCatalogChanged`, which the GUI window close, rename and delete and the Settings
+  auto-follow fan-out post. A change to a `window.list` field outside dispatch owes one of these signals
+  or a direct `refreshWindowCache` (the remote-catalog dedupe, `ControlServer.takeFrontmost`), since an
+  idle follower's poll does not rebuild the cache. Ignore notification payloads: carrying non-Sendable
   `Notification` into a main-actor region fails Swift 6 Release WMO even when Debug passes.
 
 ## Control catalog
 
-- Commands are `window.new`, `window.list`, `window.select`, `window.close`, `window.rename`,
+- Commands are `window.new`, `window.list`, `window.select`, `window.go`, `window.close`, `window.rename`,
   `window.delete`, `window.resize`, `window.move`, `window.zoom`, `window.fullscreen`, and
   `window.minimize`. Keep their protocol cases, dispatch/actions, CLI mappings, and tests synchronized
   per the repository-wide control contract.
 - `window.list` returns ID/name/open/active plus open-store auto-follow/sidebar state and live
   geometry/fullscreen/zoom/minimize. Closed-window live fields are omitted. Geometry is top-left,
   display-relative, y-down, matching move/resize.
+- `window.go --to next|prev` steps the OPEN windows in library order, wrapping, through host-free
+  `WindowLibrary.navigateWindow`, which the `previous_window`/`next_window` built-ins share. A CLOSED entry
+  is not a candidate: `window.select` is the verb that opens one, and a step that silently opened a window
+  would make the wrap length depend on the library rather than on what is on screen. It takes no target and
+  no `--window`, being app-global, and errors `no other open window to navigate to` below two open windows.
+  BOTH it and the GUI twins raise through `WindowRegistry.raise`, never `AppActions.openWindow`: that hub
+  falls back to `enqueueClaim` plus a fresh scene when a raise fails, and the failure case for a step is an
+  OPEN window still attaching, so one store would get two scenes. `enqueueClaim` dedups only PENDING claims,
+  so a popped claim does not protect it. Control refuses out loud; the GUI drops the step. Both then publish
+  frontmost themselves — `WindowAccessor.reportFrontmost` rides `didBecomeKey`, which never arrives while the
+  app is inactive, the state a step from the quick terminal raises in. Read back `window.list`'s `active`.
 - Delete enforces at least one library entry without GUI confirmation. `window.select` raises or opens.
   Window ID resolution accepts active, exact ID, unique prefix, ambiguity, and not found; most library
   commands can address closed entries.
@@ -254,18 +321,22 @@ session drag are out of scope.
 
 ## Finder open
 
-- Warm `open -a agterm /path` (Discussion #230) resolves folders to themselves and files to parents,
-  queues them, and drains into the active store through `openSession(atDirectory:)`. Gate on a current
-  workspace and retry every 0.1 seconds for at most 50 ticks. After insertion, raise the active window so
+- `open -a agterm /path` (Discussion #230) resolves folders to themselves and files to parents,
+  queues them, and drains into the active store through `openSession(atDirectory:)`. A local destination waits
+  for a current workspace, retrying every 0.1 seconds for at most 50 ticks; a remote one refuses at once
+  without waiting for its catalog. After insertion, raise the active window so
   a minimized target becomes visible.
 - `CFBundleDocumentTypes` with `public.folder` and Viewer role adds Finder's Open With entry; it is not
   required for the `odoc` event itself.
-- Cold `open -a` is deliberately unsupported. SwiftUI fully initializes then retracts its auto-created
-  `WindowGroup` before delivering `odoc`, and macOS reaps the windowless process without
-  `applicationWillTerminate`. Independent bundle IDs reproduce it; preventing last-window termination,
-  forced reopen, untitled/reopen delegates, and in-process claim tricks do not solve it.
-- AppKit terminals create windows manually; Muxy's SwiftUI implementation routes cold opens through its
-  CLI. The clean workaround is an `odoc` to `oapp` relaunch, rejected because it double-launches and
-  flickers for the rare cold case. `defaultLaunchBehavior(.presented)` requires macOS 15 and cannot be
-  conditionally expressed in the macOS 14 `SceneBuilder`.
 - Finder open composes `session.new --cwd` with frontmost placement, so it is keep-in-sync exempt.
+- A cold launch by URL (`GURL`) or document (`odoc`) closes the launch window inside that event, before
+  `applicationDidFinishLaunching`, after it adopted the saved frontmost id; SwiftUI shows the others.
+  `LaunchHandoff.isHandoff` (agtermCore) recognises the close (no user or control close runs inside those events;
+  `NSRunningApplication.isFinishedLaunching` is already true there, hence `AppDelegate.launchFinished`),
+  `WindowRegistry.retire` unregisters that NSWindow and records `launchHandoffID`, every close effect is skipped, and
+  one main-queue hop reopens the id with the same store and surfaces. A retired window posts a second `willClose` and
+  keeps keying while SwiftUI closes it: those closes, its `bringForward` and its frontmost reports are ignored, and
+  the stray reconcile leaves it to SwiftUI, since closing it from there raises inside AppKit.
+- Every restored window then takes key during its attach-time raises, so a cold open waits for all of them
+  (`WindowRegistry.isPresented`) before acting: a session link selects its row, and queued folders target
+  `launchHandoffID`'s window, judged ready by its own store, then open there (or meet the remote refusal) and raise it.

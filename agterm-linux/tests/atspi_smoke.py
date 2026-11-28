@@ -72,6 +72,15 @@ def find_app(process_id):
     return matches[-1] if matches else None
 
 
+def file_holds(path, expected):
+    """`printf > file` creates the file before it writes, so existing proves nothing about its contents."""
+    try:
+        with open(path, encoding="utf-8") as source:
+            return source.read() == expected
+    except FileNotFoundError:
+        return False
+
+
 def wait_for(predicate, message, timeout=12, required=True):
     """Poll `predicate` until it returns something truthy.
 
@@ -406,7 +415,7 @@ def focus_accessible_window(window, process_id):
     # AT-SPI can expose a newly presented GTK window before X11 marks it visible.
     # Keep targeting this exact title while the window manager finishes mapping it.
     command = [
-        "xdotool", "search", "--onlyvisible", "--name", f"^{re.escape(title)}$",
+        "xdotool", "search", "--onlyvisible", "--all", "--pid", str(process_id), "--name", f"^{re.escape(title)}$",
         "windowactivate", "--sync", "%@",
     ]
     assert poll(lambda: subprocess.run(command, check=False, stdout=subprocess.DEVNULL,
@@ -541,7 +550,9 @@ def mouse_click(node_provider, process_id, window_title=None, button="right", co
     hold = ["keydown", modifier] if modifier else []
     try:
         subprocess.run(
-            ["xdotool", *hold, "mousemove", "--sync", str(x), str(y), *click, str(number)],
+            # XTest preserves event order. --sync waits for a movement event forever when the
+            # pointer is already on the target, which is common when reopening a row menu.
+            ["xdotool", *hold, "mousemove", str(x), str(y), *click, str(number)],
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1612,8 +1623,9 @@ def verify_upstream_control_parity(env):
             "cmd": "session.status", "target": initial_session,
             "args": {"status": "active", "pane": "left", "window": window_id},
         })
-        assert not competing["ok"] and competing.get("error") == "blocked status owned by pane right", competing
+        assert competing["ok"], competing
         assert parity_session().get("status") == "blocked"
+        assert "left" in parity_session().get("activePanes", []), parity_session()
         assert raw_control_json(env, {
             "cmd": "session.status", "target": initial_session,
             "args": {"status": "idle", "pane": "right", "window": window_id},
@@ -3475,9 +3487,7 @@ def verify_remote_presentation(env):
                      "sizePercent": 60},
         })
         assert overlay["ok"], overlay
-        wait_for(lambda: os.path.exists(overlay_marker), "remote overlay job did not run on origin")
-        with open(overlay_marker, encoding="utf-8") as source:
-            assert source.read() == "origin-job"
+        wait_for(lambda: file_holds(overlay_marker, "origin-job"), "remote overlay job did not run on origin")
         wait_for(lambda: raw_control_json(origin_env, {
             "cmd": "session.overlay.result", "target": origin_id,
         }).get("result", {}).get("exitCode") == 0,
@@ -3488,9 +3498,8 @@ def verify_remote_presentation(env):
             "args": {"text": "printf 'daemon-typed' > " + shlex.quote(typed_marker) + "\n"},
         })
         assert typed["ok"], typed
-        wait_for(lambda: os.path.exists(typed_marker), "origin could not type through its daemon while following")
-        with open(typed_marker, encoding="utf-8") as source:
-            assert source.read() == "daemon-typed"
+        wait_for(lambda: file_holds(typed_marker, "daemon-typed"),
+                 "origin could not type through its daemon while following")
         text_read = raw_control_json(origin_env, {
             "cmd": "session.text", "target": origin_id, "args": {"all": True},
         })
@@ -4123,7 +4132,8 @@ def verify_sidebar_session_drag(env):
             return window_tree(env, window_id)["workspaces"]
 
         def distribution():
-            return {w["name"]: [s["name"] for s in w["sessions"]] for w in workspaces()}
+            return {w["name"]: [s["name"] for s in w["sessions"]] for w in workspaces()
+                    if not w.get("root") or w["sessions"]}
 
         def session_id_of(name):
             session_id = next((s["id"] for w in workspaces() for s in w["sessions"]
@@ -4243,7 +4253,7 @@ def verify_sidebar_workspace_drag(env):
             return window_tree(env, window_id)["workspaces"]
 
         def ws_names():
-            return [w["name"] for w in workspaces()]
+            return [w["name"] for w in workspaces() if not w.get("root")]
 
         def distribution():
             return {w["name"]: [s["id"] for s in w["sessions"]] for w in workspaces()}
@@ -4480,7 +4490,7 @@ def verify_sidebar_multiselect_collapse(env):
 
         def distribution():
             return {w["name"]: [s["name"] for s in w["sessions"]]
-                    for w in window_tree(env, window_id)["workspaces"]}
+                    for w in window_tree(env, window_id)["workspaces"] if not w.get("root") or w["sessions"]}
 
         def session_id_of(name):
             session_id = next((s["id"] for w in window_tree(env, window_id)["workspaces"]
@@ -7443,19 +7453,22 @@ def main():
     scenario = os.environ.get("AGTERM_ATSPI_SCENARIO")
     if scenario is None:
         failures = []
-        for child_scenario in (
-            "normal", "upstream-controls", "upstream-v0391", "remote-v0391", "html-overlay", "overlay-visual", "live-restart", "live-fish-restart",
-            "live-wait-output", "startup-environment",
+        scenarios = (
+            "normal", "upstream-controls", "upstream-v0391", "upstream-v0400", "upstream-v0411", "upstream-v0430", "sidebar-v0400", "links-v0400", "remote-v0391", "html-overlay", "overlay-visual", "live-restart", "live-fish-restart", "live-command-restart",
+            "v0430-gui", "v0430-input", "v0430-sidebar", "v0441", "live-wait-output", "live-control-memory", "live-scratch",
+            "v0441-audit-gui", "v0441-audit-live", "v0441-audit-transfers", "v0441-audit-pages", "v0441-audit-capture",
+            "startup-environment",
             "dashboard-modal", "context-menu",
             "window-key-dispatch",
-            "split-exit", "split-primary-exit", "window-ownership", "preferences-pages",
+            "split-exit", "split-primary-exit", "split-ratio-restore", "window-ownership", "preferences-pages",
             "notification-reveal", "notification-focus", "session-pickers",
             "session-switch-commit", "session-switch-zoom", "session-switch-scroll",
             "session-switch-sessionless", "session-switch-leader", "leader-repeat", "session-switch-entry",
             "session-switch-deactivate", "child-gdk-env",
             "child-gdk-env-inverted",
             "custom-command-failures", "remote-presentation", "control-hooks",
-            "surface-lifetimes", "surface-failures",
+            "surface-lifetimes", "surface-failures", "gl-teardown", "gl-teardown-glx", "gl-teardown-quarantine",
+            "gl-teardown-quarantine-close",
             "background-overlay-grid", "zoom-floating-overlay",
             "sidebar-row-height", "companion-layout", "companion-identity", "ibus-lifecycle",
             "sidebar-narrow-clipping",
@@ -7465,9 +7478,16 @@ def main():
             "sidebar-multiselect",
             "chrome-focus-buttons", "chrome-focus-sidebar", "chrome-focus-popovers",
             "recent-clear", "control-picker", "control-ask", "ask-visual", "palette-lifecycle", "palette-layout-navigation",
+            "clipboard-osc52",
             "auto-follow", "hidden-toolbar", "desktop-actions",
             "theme-many-sessions",
-        ):
+        )
+        selected = os.environ.get("AGTERM_ATSPI_SCENARIOS")
+        selected = selected.split(",") if selected else scenarios
+        unknown = set(selected) - set(scenarios)
+        if unknown:
+            raise ValueError("unknown GTK scenarios: " + ", ".join(sorted(unknown)))
+        for child_scenario in selected:
             child_env = dict(os.environ, AGTERM_ATSPI_SCENARIO=child_scenario)
             result = subprocess.run([sys.executable, __file__], env=child_env)
             if result.returncode != 0:
@@ -7527,11 +7547,66 @@ def main():
             verify_normal_toolbar(env, state, home)
         elif scenario == "window-key-dispatch":
             verify_window_key_dispatch(env)
+        elif scenario == "split-ratio-restore":
+            from atspi_split_ratio import verify_split_ratio_restore
+            verify_split_ratio_restore(env, state)
         elif scenario == "upstream-controls":
             verify_upstream_control_parity(env)
         elif scenario == "upstream-v0391":
             from atspi_v0391 import verify_v0391
             verify_v0391(env, state)
+        elif scenario == "upstream-v0400":
+            from atspi_v0400 import verify_v0400
+            verify_v0400(env, state)
+        elif scenario == "upstream-v0411":
+            from atspi_v0411 import verify_v0411
+            verify_v0411(env, state)
+        elif scenario == "v0441":
+            from atspi_v0441 import verify_v0441
+            verify_v0441(env, state)
+        elif scenario == "v0441-audit-gui":
+            from atspi_v0441_audit import verify_gui
+            verify_gui(env, state)
+        elif scenario == "v0441-audit-live":
+            from atspi_v0441_audit import verify_live
+            verify_live(env, state)
+        elif scenario == "v0441-audit-transfers":
+            from atspi_v0441_transfers import verify_transfers
+            verify_transfers(env, state)
+        elif scenario == "v0441-audit-pages":
+            from atspi_v0441_pages import verify_pages
+            verify_pages(env, state)
+        elif scenario == "v0441-audit-late-restart":
+            from atspi_v0441_late_restart import verify_late_restart
+            verify_late_restart(env, state)
+        elif scenario == "v0441-audit-capture":
+            from atspi_v0441_capture import verify_capture
+            verify_capture(env, state)
+        elif scenario == "v0441-audit-upgrade":
+            from atspi_v0441_upgrade import verify_upgrade
+            verify_upgrade(env, state)
+        elif scenario == "v0430-input":
+            from atspi_v0430_input import verify_input_v0430
+            verify_input_v0430(env, state)
+        elif scenario == "v0430-sidebar":
+            from atspi_v0430_sidebar import verify_sidebar_v0430
+            verify_sidebar_v0430(env, state)
+        elif scenario == "v0430-gui":
+            from atspi_v0430_gui import verify_v0430_gui
+            verify_v0430_gui(env, state)
+        elif scenario == "upstream-v0430":
+            from atspi_v0430 import verify_v0430
+            verify_v0430(env, state)
+        elif scenario in ("remote-v0430", "v0430-viewers", "v0430-history", "v0441-remote"):
+            from atspi_v0430_remote import verify_v0430_remote
+            verify_v0430_remote(env, state, acceptance=scenario == "v0430-viewers", history_only=scenario == "v0430-history",
+                               v0441_only=scenario == "v0441-remote")
+        elif scenario == "sidebar-v0400":
+            from atspi_v0400_sidebar import verify_sidebar_v0400
+            verify_sidebar_v0400(env, state)
+        elif scenario == "links-v0400":
+            from atspi_v0400_links import verify_links_v0400
+            verify_links_v0400(env, state)
         elif scenario == "companion-layout":
             from atspi_companion_layout import verify_companion_layout
             verify_companion_layout(env, state)
@@ -7541,9 +7616,9 @@ def main():
         elif scenario == "companion-identity":
             from atspi_companion_identity import verify_companion_identity
             verify_companion_identity(env)
-        elif scenario == "remote-v0391":
+        elif scenario in ("remote-v0391", "remote-gui-catalog"):
             from atspi_v0391_remote import verify_remote_v0391
-            verify_remote_v0391(env, state)
+            verify_remote_v0391(env, state, catalog_only=scenario == "remote-gui-catalog")
         elif scenario == "html-overlay":
             from atspi_html_overlay import verify_html_overlay
             verify_html_overlay(env, state)
@@ -7552,14 +7627,22 @@ def main():
         elif scenario == "overlay-visual":
             from atspi_overlay_visual import verify_overlay_visual
             verify_overlay_visual(env, state)
-        elif scenario in ("live-restart", "live-fish-restart"):
+        elif scenario in ("live-restart", "live-fish-restart", "live-command-restart"):
             from atspi_restart_v0351 import verify_restart_v0351
             if scenario == "live-fish-restart":
                 env = dict(env, AGTERM_TEST_LOGIN_SHELL="/usr/bin/fish")
+            if scenario == "live-command-restart":
+                env = dict(env, AGTERM_TEST_COMMAND_SHELL="/usr/bin/fish")
             verify_restart_v0351(env, state)
         elif scenario == "live-wait-output":
             from atspi_live_wait_output import verify_live_wait_output
             verify_live_wait_output(env, state)
+        elif scenario == "live-control-memory":
+            from atspi_live_control_memory import verify_live_control_memory
+            verify_live_control_memory(env, state)
+        elif scenario == "live-scratch":
+            from atspi_v0430 import verify_live_scratch
+            verify_live_scratch(env, state)
         elif scenario == "startup-environment":
             from atspi_startup_environment import verify_startup_environment
             verify_startup_environment(env, state)
@@ -7574,6 +7657,9 @@ def main():
         elif scenario == "palette-layout-navigation":
             from atspi_palette_layout import verify_palette_layout_navigation
             verify_palette_layout_navigation(env)
+        elif scenario == "clipboard-osc52":
+            from atspi_clipboard_osc52 import verify_clipboard_osc52
+            verify_clipboard_osc52(env)
         elif scenario == "dashboard-modal":
             verify_dashboard_modal(env)
         elif scenario == "context-menu":
@@ -7604,6 +7690,18 @@ def main():
             verify_surface_configuration_lifetimes(env)
         elif scenario == "surface-failures":
             verify_surface_failure_diagnostics(env)
+        elif scenario == "gl-teardown":
+            from atspi_gl_teardown import verify_gl_teardown
+            verify_gl_teardown(env, state, scenario)
+        elif scenario == "gl-teardown-glx":
+            from atspi_gl_teardown import verify_gl_teardown
+            verify_gl_teardown(env, state, scenario, require_api="glx")
+        elif scenario == "gl-teardown-quarantine":
+            from atspi_gl_teardown import verify_gl_teardown_quarantine
+            verify_gl_teardown_quarantine(env, state)
+        elif scenario == "gl-teardown-quarantine-close":
+            from atspi_gl_teardown import verify_gl_teardown_quarantine_close
+            verify_gl_teardown_quarantine_close(env, state)
         elif scenario == "background-overlay-grid":
             # Function-local: this harness re-execs itself per scenario, so it runs as `__main__` and
             # the sibling's `from atspi_smoke import …` loads a SECOND copy of this file; a module-scope

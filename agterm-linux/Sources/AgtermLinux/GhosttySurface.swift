@@ -21,7 +21,8 @@ final class GhosttySurface: PaneRoleMutableSurface {
     let rootWidget: OpaquePointer
     /// The GtkGLArea widget (stored as OpaquePointer; cast at GTK call sites).
     let glArea: OpaquePointer
-    private(set) var surface: ghostty_surface_t?
+    var surface: ghostty_surface_t?
+    var retainedGLOwner: OpaquePointer?
     var isRealized: Bool { surface != nil }
     /// The key controller + a GtkIMContext for composed input (dead-keys / compose / CJK): key events are
     /// filtered through the IM, which commits the composed text via the `commit` signal.
@@ -33,11 +34,14 @@ final class GhosttySurface: PaneRoleMutableSurface {
     var spawnKey: UUID?
     var awaitingSpawnPermit = false
     var launchSeed: LinuxPaneLaunchProvider?
+    var detachedLaunchCommand: String?
 
     /// The owning session's id (so the host can route close/title back to the model).
     let sessionID: UUID
     weak var controller: AppController?
     var linkBrowserOverride = false
+    var releasingLinkClick = false
+    var pasteCopying = false
     /// Concrete host role; unlike a split boolean this distinguishes notification and focus behavior
     /// for main, split, overlay, scratch, and quick surfaces.
     private(set) var role: LinuxSurfaceRole
@@ -77,10 +81,10 @@ final class GhosttySurface: PaneRoleMutableSurface {
     var mouseOverLink = false
     private var mouseShapeName = "text"
     /// Surface-owned C configuration buffers. libghostty may consume these after surface creation.
-    private var configurationStorage: GhosttySurfaceConfigurationStorage?
+    var configurationStorage: GhosttySurfaceConfigurationStorage?
     /// Per-surface overlay configs (session background/font override), retained until a newer overlay
     /// replaces them or the surface is torn down.
-    private var ownedConfigs: [ghostty_config_t] = []
+    var ownedConfigs: [ghostty_config_t] = []
     private var oscBackgroundColorHex: String?
     private var pendingFontRestore: Double?
     var dashboardFontOverride: Double? {
@@ -110,7 +114,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
     var didHandleProcessExit = false
 
     isolated deinit {
-        if let surface { ghostty_surface_free(surface) }
+        assert(surface == nil, "the widget's destroy discharges the engine surface")
         ownedConfigs.forEach { ghostty_config_free($0) }
         configurationStorage?.release()
         if let exitCodeFile { try? FileManager.default.removeItem(atPath: exitCodeFile) }
@@ -197,6 +201,9 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let fileDrop = gtk_drop_target_new(gdk_file_list_get_type(), GDK_ACTION_COPY)
         connect(fileDrop, "drop", unsafeBitCast(surfaceDropFiles as @convention(c) (OpaquePointer?, UnsafePointer<GValue>?, Double, Double, gpointer?) -> gboolean, to: GCallback.self), me)
         gtk_widget_add_controller(W(glArea), fileDrop)
+        let imageDrop = gtk_drop_target_new(gdk_texture_get_type(), GDK_ACTION_COPY)
+        connect(imageDrop, "drop", unsafeBitCast(surfaceDropImage, to: GCallback.self), me)
+        gtk_widget_add_controller(W(glArea), imageDrop)
     }
 
     // MARK: - Lifecycle
@@ -271,11 +278,8 @@ final class GhosttySurface: PaneRoleMutableSurface {
         }
         let appearanceSide = LinuxAppearanceSide(isDark: AppController.systemIsDark)
         GhosttyApp.shared.applyColorScheme(appearanceSide)
-        if LinuxSurfaceFailureInjection.failure(for: role) == .creation {
-            surface = nil
-        } else {
-            surface = ghostty_surface_new(app, &cfg)
-        }
+        let injected = LinuxSurfaceFailureInjection.failure(for: role) == .creation
+        surface = injected ? nil : newSurfaceRetainingGLContext(app, &cfg)
         guard let surface else {
             // libghostty exposes no error value here and may reject one surface for fonts, renderer,
             // config, terminal initialization, or allocation. Keep the diagnostic on this exact host;
@@ -292,7 +296,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
         pushSize()
         ghostty_surface_set_focus(surface, true)
         applyColorScheme(appearanceSide)   // report the system light/dark scheme (OSC color-scheme queries)
-        reapplyWatermarkIfNeeded()
+        if waitAfterCommand { reapplySessionConfigIfNeeded() } else { reapplyWatermarkIfNeeded() }
     }
 
     private func showCreationFailure() {
@@ -410,7 +414,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let watermark = LinuxBackgroundOverlayPolicy.watermark(
             oscLatch: oscBackgroundColorHex, fixedBackground: fixedBackgroundColor,
             sessionBackground: usesSessionWatermark ? pane.flatMap { session?.effectiveBackground(for: $0) } : nil)
-        guard LinuxBackgroundOverlayPolicy.shouldReapply(
+        guard waitAfterCommand || LinuxBackgroundOverlayPolicy.shouldReapply(
             force: force, oscLatch: oscBackgroundColorHex, watermark: watermark,
             hasFontOverride: dashboardFontOverride != nil || session?.fontSize != nil) else { return }
         let resolvedImagePath = session.flatMap { session in
@@ -421,7 +425,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let effectiveFontSize = dashboardFontOverride ?? session?.fontSize ?? fontSize
         let overlay = LinuxBackgroundOverlayPolicy.overlayText(
             oscLatch: oscBackgroundColorHex, watermark: watermark, resolvedImagePath: resolvedImagePath,
-            fontSize: effectiveFontSize, windowOpacity: effectiveWindowOpacity)
+            fontSize: effectiveFontSize, windowOpacity: effectiveWindowOpacity) + exitConfig
         guard let config = GhosttyApp.shared.configWithOverlay(overlay, settings: settings) else { return }
         ghostty_surface_update_config(surface, config)
         ownedConfigs.forEach { ghostty_config_free($0) }
@@ -433,7 +437,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let inherited = role.statusPane.flatMap { pane in
             controller?.store.session(withID: sessionID)?.effectiveBackground(for: pane)
         }
-        guard oscBackgroundColorHex != nil
+        guard waitAfterCommand || oscBackgroundColorHex != nil
                 || fixedBackgroundColor != nil
                 || usesSessionWatermark && inherited != nil else { return }
         reapplyBackgroundOverlay(windowOpacity: windowOpacity, settings: settings)
@@ -561,7 +565,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
     func mouseMoved(_ controller: OpaquePointer?, x: Double, y: Double) {
         guard let surface else { return }
         let point = GhosttySurfaceGeometry.pointerPosition(gtkX: x, gtkY: y)
-        ghostty_surface_mouse_pos(surface, point.x, point.y, currentMods(controller))
+        ghostty_surface_mouse_pos(surface, point.x, point.y, linkInputModifiers(currentMods(controller)))
     }
 
     /// Pointer left the surface: report an out-of-bounds position so libghostty clears
@@ -576,10 +580,13 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let point = GhosttySurfaceGeometry.pointerPosition(gtkX: x, gtkY: y)
         let mods = currentMods(gesture)
         if pressed { rememberLinkModifiers(mods) }
-        ghostty_surface_mouse_pos(surface, point.x, point.y, mods)
+        let engineMods = linkInputModifiers(mods)
+        ghostty_surface_mouse_pos(surface, point.x, point.y, engineMods)
         let btn = gesture.map { gtk_gesture_single_get_current_button($0) } ?? 1
         let gbtn: ghostty_input_mouse_button_e = btn == 2 ? GHOSTTY_MOUSE_MIDDLE : (btn == 3 ? GHOSTTY_MOUSE_RIGHT : GHOSTTY_MOUSE_LEFT)
-        _ = ghostty_surface_mouse_button(surface, pressed ? GHOSTTY_MOUSE_PRESS : GHOSTTY_MOUSE_RELEASE, gbtn, mods)
+        releasingLinkClick = !pressed
+        defer { releasingLinkClick = false }
+        _ = ghostty_surface_mouse_button(surface, pressed ? GHOSTTY_MOUSE_PRESS : GHOSTTY_MOUSE_RELEASE, gbtn, engineMods)
     }
 
     func setFocus(_ focused: Bool) {
@@ -652,9 +659,6 @@ final class GhosttySurface: PaneRoleMutableSurface {
         let isInterrupt = keyval == 0xFF1B || (control && !hasOtherModifiers && baseScalar?.value == 0x63)
         let keystroke: StatusKeystroke = isInterrupt ? .interrupt
             : (keyval == 0xFF0D || keyval == 0xFF8D ? .submit : .other)
-        if let pane = role.statusPane {
-            controller?.clearAttentionStatus(sessionID, pane: pane, keystroke: keystroke)
-        }
 
         // App-level shortcuts run first via the shared keymap (rebindable built-ins + custom commands +
         // the fixed arrow/page/font fallback). All the dispatch logic lives in AppController.handleKey so
@@ -664,10 +668,14 @@ final class GhosttySurface: PaneRoleMutableSurface {
                                  context: shortcutKeyContext(event: event, keycode: keycode)) == true {
             return true
         }
+        if handlesPasteKey(keyval: keyval, keycode: keycode, state: state) { userPaste(); return true }
         if state & (ModifierKeyMods.controlBit | ModifierKeyMods.superBit | ModifierKeyMods.altBit) == 0,
            ModifierKeyMods.modifierBit(forKeyval: keyval) == nil,
            controller?.retryRemotePane(self, keycode: keycode) == true { return true }
         if controller?.paneLeadConsumesPress(self, keyval: keyval, keycode: keycode, state: state) == true { return true }
+        if ModifierKeyMods.modifierBit(forKeyval: keyval) == nil, let pane = role.statusPane {
+            controller?.clearAttentionStatus(sessionID, pane: pane, keystroke: keystroke)
+        }
 
         // Route through the IM context: a dead-key/compose/CJK sequence is CONSUMED here (its result
         // arrives via the `commit` signal → imCommit). Plain keys pass through (filter returns false) and
@@ -771,6 +779,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
     }
 
     func applyPwd(_ pwd: String) {
+        if role == .scratch { controller?.scratchReportedPwd(sessionID, pwd); return }
         guard reportsPaneState else { return }
         controller?.sessionDidReportPwd(sessionID, pwd, isSplit: isSplitPane)
     }
@@ -806,6 +815,9 @@ final class GhosttySurface: PaneRoleMutableSurface {
 
     func handleHeldProcessExit() {
         guard waitAfterCommand, let pane = UUID(uuidString: paneToken) else { return }
+        // Link-loss handling already cleared the role; a later held-exit callback must not
+        // erase a takeover queued while reconnecting.
+        guard !RemoteReconnectBook.shared.waiting(pane: pane) else { return }
         ZmxLeadBook.shared.forget(pane: pane)
         syncLeadCover()
         controller?.store.leadRoleChanged()
@@ -863,10 +875,7 @@ final class GhosttySurface: PaneRoleMutableSurface {
         spawnPacer = nil
         spawnKey = nil
         launchSeed = nil
-        if let surface {
-            ghostty_surface_free(surface)
-            self.surface = nil
-        }
+        dischargeEngineSurface()
         finishExitCodeCapture()
         ownedConfigs.forEach { ghostty_config_free($0) }
         ownedConfigs = []
@@ -886,7 +895,7 @@ private func wrap(_ data: gpointer?) -> GhosttySurface? {
 /// time). Fired when the widget is destroyed — the LAST signal, so the object stays valid through any
 /// focus-leave/etc. emitted during teardown.
 private let surfaceDestroy: @MainActor @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, data in
-    if let data { Unmanaged<GhosttySurface>.fromOpaque(data).release() }
+    if let data { MainActor.assumeIsolated { surfaceWidgetDestroyed(data) } }
 }
 private let surfaceRealize: @MainActor @convention(c) (OpaquePointer?, gpointer?) -> Void = { _, data in
     MainActor.assumeIsolated { wrap(data)?.realize() }
@@ -960,41 +969,24 @@ private let surfaceDropString: @MainActor @convention(c) (OpaquePointer?, Unsafe
         // Defensive guard for in-app sidebar drags if a compositor offers COPY anyway.
         if UUID(uuidString: payload) != nil { return 0 }
         if payload.hasPrefix("w:"), UUID(uuidString: String(payload.dropFirst(2))) != nil { return 0 }
-        guard let text = ShellEscape.dropPayload(payload) else { return 0 }
         surface.grabFocus(supersedingPopoverCapture: true)
-        surface.inject(text: text)
-        return 1
+        return surface.pasteOffer(LinuxPasteClipboard.dropOffer(payload)) ? 1 : 0
     }
 }
 private let surfaceDropFiles: @MainActor @convention(c) (OpaquePointer?, UnsafePointer<GValue>?, Double, Double, gpointer?) -> gboolean = { _, value, _, _, data in
     MainActor.assumeIsolated {
-        guard let value, let boxed = g_value_get_boxed(value), let surface = wrap(data) else { return 0 }
-        let fileList = OpaquePointer(boxed)
-        guard let files = gdk_file_list_get_files(fileList) else { return 0 }
-        defer { g_slist_free(files) }
-
-        var parts: [String] = []
-        var node: UnsafeMutablePointer<GSList>? = files
-        while let current = node {
-            if let rawFile = current.pointee.data {
-                let file = OpaquePointer(rawFile)
-                if let cpath = g_file_get_path(file) {
-                    let path = String(cString: cpath)
-                    g_free(cpath)
-                    parts.append(ShellEscape.path(path))
-                } else if let curi = g_file_get_uri(file) {
-                    let uri = String(cString: curi)
-                    g_free(curi)
-                    parts.append(ShellEscape.path(uri))
-                }
-            }
-            node = current.pointee.next
-        }
-
-        let text = parts.filter { !$0.isEmpty }.joined(separator: " ")
-        guard !text.isEmpty else { return 0 }
+        guard let value, let surface = wrap(data) else { return 0 }
+        let urls = LinuxPasteClipboard.files(value)
+        guard !urls.isEmpty else { return 0 }
         surface.grabFocus(supersedingPopoverCapture: true)
-        surface.inject(text: text)
-        return 1
+        return surface.pasteOffer(PasteOffer(urls: urls)) ? 1 : 0
+    }
+}
+private let surfaceDropImage: @MainActor @convention(c) (OpaquePointer?, UnsafePointer<GValue>?, Double, Double, gpointer?) -> gboolean = { _, value, _, _, data in
+    MainActor.assumeIsolated {
+        guard let value, let object = g_value_get_object(value), let surface = wrap(data),
+              let bytes = LinuxPasteClipboard.png(OpaquePointer(object)) else { return 0 }
+        surface.grabFocus(supersedingPopoverCapture: true)
+        return surface.pasteOffer(PasteOffer(image: bytes)) ? 1 : 0
     }
 }

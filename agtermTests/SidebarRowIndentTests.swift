@@ -38,6 +38,9 @@ final class SidebarRowIndentTests: XCTestCase {
             pairWindow?.orderOut(nil)
             window = nil
             pairWindow = nil
+            GhosttyApp.shared.setHiddenInterfaceElements([])
+            GhosttyApp.shared.setSidebarDensity(.standard)
+            GhosttyApp.shared.setFlaggedViewLayout(.flat)
             scroll = nil
             outline = nil
             coordinator = nil
@@ -155,6 +158,189 @@ final class SidebarRowIndentTests: XCTestCase {
                                          "\(session.displayName): \(type(of: view)) runs past the sidebar edge")
             }
         }
+    }
+
+    func testHiddenChevronsStartWorkspaceRowsAtTheEdgeOnEveryVersion() throws {
+        GhosttyApp.shared.setHiddenInterfaceElements([.workspaceChevrons])
+        try buildSidebar()
+
+        let workspace = try workspaceRow()
+        XCTAssertEqual(outline.frameOfOutlineCell(atRow: workspace), .zero)
+        XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: workspace).minX, 0)
+        XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: try sessionRow()).minX, Self.indentationPerLevel)
+    }
+
+    // hiding the triangle through shouldShowOutlineCellForItem made AppKit ignore collapseItem for that row
+    func testHiddenChevronsLeaveTheWorkspaceFoldable() throws {
+        GhosttyApp.shared.setHiddenInterfaceElements([.workspaceChevrons])
+        try buildSidebar()
+
+        let node = try XCTUnwrap(outline.item(atRow: try workspaceRow()))
+        outline.collapseItem(node)
+
+        XCTAssertFalse(outline.isItemExpanded(node))
+    }
+
+    func testHiddenChevronsKeepACompanionParentsTriangleWholeAheadOfItsContent() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let parent = try XCTUnwrap(store.activeSession)
+        _ = try store.addCompanion(to: parent.id).get()
+        try buildSidebar()
+        let nativeWidth = outline.frameOfOutlineCell(atRow: try row(of: parent.id)).width
+        XCTAssertGreaterThan(nativeWidth, 0)
+        GhosttyApp.shared.setHiddenInterfaceElements([.workspaceChevrons])
+
+        for density in [SidebarDensity.standard, .compact] {
+            GhosttyApp.shared.setSidebarDensity(density)
+            postAppearanceChange()
+            let row = try row(of: parent.id)
+            let triangle = outline.frameOfOutlineCell(atRow: row)
+            XCTAssertEqual(triangle.width, nativeWidth, "\(density)")
+            XCTAssertGreaterThanOrEqual(triangle.minX, 0, "\(density)")
+            XCTAssertEqual(triangle.maxX, outline.frameOfCell(atColumn: 0, row: row).minX, "\(density)")
+        }
+    }
+
+    func testHiddenChevronsKeepARootParentsTriangleWholeAheadOfItsContent() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let root = try XCTUnwrap(store.rootWorkspace)
+        let parent = try XCTUnwrap(store.addSession(toWorkspace: root.id, cwd: "/tmp", select: false))
+        let companion = try store.addCompanion(to: parent.id).get()
+        try buildSidebar()
+        let nativeWidth = outline.frameOfOutlineCell(atRow: try row(of: parent.id)).width
+        XCTAssertGreaterThan(nativeWidth, 0)
+        GhosttyApp.shared.setHiddenInterfaceElements([.workspaceChevrons])
+
+        for density in [SidebarDensity.standard, .compact] {
+            GhosttyApp.shared.setSidebarDensity(density)
+            postAppearanceChange()
+            let row = try row(of: parent.id)
+            let triangle = outline.frameOfOutlineCell(atRow: row)
+            let content = outline.frameOfCell(atColumn: 0, row: row).minX
+            XCTAssertEqual(triangle.width, nativeWidth, "\(density)")
+            XCTAssertGreaterThanOrEqual(triangle.minX, 0, "\(density)")
+            XCTAssertEqual(triangle.maxX, content, "\(density)")
+            XCTAssertGreaterThan(outline.frameOfCell(atColumn: 0, row: try self.row(of: companion.id)).minX, content, "\(density)")
+        }
+    }
+
+    func testATopLevelParentsPillSpansTheChevronStripSoItsTriangleSitsInside() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let inWorkspace = try XCTUnwrap(store.activeSession)
+        let root = try XCTUnwrap(store.rootWorkspace)
+        let parent = try XCTUnwrap(store.addSession(toWorkspace: root.id, cwd: "/tmp", select: false))
+        _ = try store.addCompanion(to: parent.id).get()
+        try buildSidebar()
+
+        for density in [SidebarDensity.standard, .compact] {
+            GhosttyApp.shared.setSidebarDensity(density)
+            postAppearanceChange()
+            let rootRow = try row(of: parent.id)
+            let triangle = outline.frameOfOutlineCell(atRow: rootRow)
+            let pill = try pillAndIcon(of: parent.id).pill
+            XCTAssertGreaterThan(triangle.width, 0, "\(density)")
+            XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: rootRow).minX,
+                           outline.frameOfCell(atColumn: 0, row: try workspaceRow()).minX, "\(density)")
+            XCTAssertGreaterThanOrEqual(triangle.minX, pill.minX, "\(density)")
+            XCTAssertLessThanOrEqual(triangle.maxX, pill.maxX, "\(density)")
+            XCTAssertEqual(try pillAndIcon(of: inWorkspace.id).pill.minX, 8, "\(density)")
+        }
+    }
+
+    func testTogglingChevronsOnAMountedSidebarReappliesTheLayoutBothWays() throws {
+        try buildSidebar()
+        postAppearanceChange()
+        let shown = try layoutSnapshot()
+        XCTAssertNotEqual(shown.triangle, .zero)
+        XCTAssertEqual(scroll.contentInsets.left, 8)
+
+        GhosttyApp.shared.setHiddenInterfaceElements([.workspaceChevrons])
+        postAppearanceChange()
+        XCTAssertEqual(outline.frameOfOutlineCell(atRow: try workspaceRow()), .zero)
+        XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: try workspaceRow()).minX, 0)
+        XCTAssertEqual(scroll.contentInsets.left, 6)
+
+        GhosttyApp.shared.setHiddenInterfaceElements([])
+        postAppearanceChange()
+        XCTAssertEqual(try layoutSnapshot(), shown)
+        XCTAssertEqual(scroll.contentInsets.left, 8)
+    }
+
+    func testFlatAndPlainFlaggedRowsDropTheStripWithChevronsShown() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let session = try XCTUnwrap(store.activeSession)
+        store.setFlag(true, forSession: session.id)
+        try buildSidebar()
+        let tree = try layoutSnapshot()
+
+        for layout in [FlaggedViewLayout.flat, .plain] {
+            GhosttyApp.shared.setFlaggedViewLayout(layout)
+            store.setSidebarMode(.flagged)
+            coordinator.reconcile()
+            XCTAssertEqual(outline.frameOfCell(atColumn: 0, row: try row(of: session.id)).minX, 6, "\(layout)")
+            XCTAssertEqual(scroll.contentInsets.left, 6, "\(layout): the margin follows the dropped strip, not the setting")
+
+            store.setSidebarMode(.tree)
+            coordinator.reconcile()
+            XCTAssertEqual(try layoutSnapshot(), tree, "\(layout): the ordinary tree keeps its strip")
+            XCTAssertEqual(scroll.contentInsets.left, 8, "\(layout)")
+        }
+    }
+
+    // the flat list moved its rows to the edge while the pill kept its 8pt inset, leaving the icon outside it
+    func testFlatAndPlainFlaggedPillsHoldTheRowIcon() throws {
+        let store = try XCTUnwrap(library.activeStore)
+        let session = try XCTUnwrap(store.activeSession)
+        store.setFlag(true, forSession: session.id)
+        try buildSidebar()
+        let tree = try pillAndIcon(of: session.id)
+
+        for density in [SidebarDensity.standard, .compact] {
+            GhosttyApp.shared.setSidebarDensity(density)
+            for layout in [FlaggedViewLayout.flat, .plain] {
+                GhosttyApp.shared.setFlaggedViewLayout(layout)
+                store.setSidebarMode(.flagged)
+                coordinator.reconcile()
+                postAppearanceChange()
+                let flat = try pillAndIcon(of: session.id)
+                XCTAssertEqual(flat.pill.minX, 0, "\(density) \(layout)")
+                XCTAssertEqual(flat.icon.minX - flat.pill.minX, 8, "\(density) \(layout)")
+
+                store.setSidebarMode(.tree)
+                coordinator.reconcile()
+                XCTAssertEqual(try pillAndIcon(of: session.id).pill.minX, 8, "\(density) \(layout)")
+            }
+        }
+        GhosttyApp.shared.setSidebarDensity(.standard)
+        postAppearanceChange()
+        XCTAssertEqual(try pillAndIcon(of: session.id).pill, tree.pill)
+    }
+
+    private func pillAndIcon(of id: UUID) throws -> (pill: NSRect, icon: NSRect) {
+        let row = try row(of: id)
+        let rowView = try XCTUnwrap(outline.rowView(atRow: row, makeIfNecessary: true) as? SidebarRowView)
+        let cell = try XCTUnwrap(outline.view(atColumn: 0, row: row, makeIfNecessary: true) as? SidebarCellView)
+        cell.layoutSubtreeIfNeeded()
+        let icon = try XCTUnwrap(cell.imageView)
+        return (rowView.selectionRect, icon.convert(icon.bounds, to: rowView))
+    }
+
+    private struct LayoutSnapshot: Equatable {
+        let triangle: NSRect
+        let workspace: NSRect
+        let session: NSRect
+    }
+
+    private func layoutSnapshot() throws -> LayoutSnapshot {
+        let workspace = try workspaceRow()
+        return LayoutSnapshot(triangle: outline.frameOfOutlineCell(atRow: workspace),
+                              workspace: outline.frameOfCell(atColumn: 0, row: workspace),
+                              session: outline.frameOfCell(atColumn: 0, row: try sessionRow()))
+    }
+
+    private func postAppearanceChange() {
+        NotificationCenter.default.post(name: .agtermAppearanceChanged, object: nil)
+        outline.layoutSubtreeIfNeeded()
     }
 
     private func row(of id: UUID) throws -> Int {

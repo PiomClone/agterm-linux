@@ -20,7 +20,17 @@ final class ControlServer: @unchecked Sendable {
     static let unavailableSuffix = ".unavailable"
 
     private let logger = LinuxStructuredLogger(category: "ControlServer")
+    @MainActor var openWorkTracking = 0
+    @MainActor var originCatalogs: [UUID: OriginCatalog] = [:]
+    @MainActor var originEvidence = CatalogPaneEvidence()
+    @MainActor var catalogStreams: [CatalogStream] = []
+    @MainActor var catalogHeartbeat: Task<Void, Never>?
+    @MainActor var nativeCatalogHeartbeat: (@MainActor () -> Void)?
     @MainActor lazy var presentationHub = PresentationHub(staleTimeout: 30)
+    @MainActor lazy var mailRelay = PresentationMailRelay { [unowned self] in
+        for id in presentationHub.subscribedSessions { gLibrary.store(forSession: id)?.publishPresentationMail(forSession: id) }
+        for catalog in originCatalogs.values { catalog.publisher.markDirty() }
+    }
     @MainActor var presentationStreams: [LinuxPresentationStream] = []
     @MainActor var presentationHeartbeatCancel: (@MainActor () -> Void)?
     @MainActor lazy var overlayJobs = OverlayJobs()
@@ -28,8 +38,10 @@ final class ControlServer: @unchecked Sendable {
     @MainActor var pendingJobCancels: Set<String> = []
     @MainActor let originEpoch = UUID().uuidString
     @MainActor var respawnGenerations: [UUID: [String: Int]] = [:]
+    @MainActor var originRespawnWatches: [String: UUID] = [:]
     @MainActor var pageServeStreams: [UUID: LinuxPageServeStream] = [:]
-    @MainActor var pendingPageClaims: [UUID: HtmlSource] = [:]
+    @MainActor lazy var snapshotBook = SnapshotOfferBook()
+    @MainActor var pendingPageClaims: [String: PendingPageClaim] = [:]
     @MainActor var companionPageTokens: [String: CompanionPageToken] = [:]
     @MainActor var pendingCompanionClaims: [UUID: CompanionPageServing] = [:]
     @MainActor var companionPageStreams: [UUID: LinuxPageServeStream] = [:]
@@ -165,6 +177,7 @@ final class ControlServer: @unchecked Sendable {
         guard let line = readLine(conn) else { return false }
         let response: ControlResponse
         if let req = try? JSONDecoder().decode(ControlRequest.self, from: line) {
+            if req.cmd == .catalogSubscribe { return handleCatalogSubscribe(conn) }
             if req.cmd == .zmxPresent {
                 let reply = openPresentationOnMain(req.target)
                 guard writeResponse(conn, reply), reply.ok,
@@ -174,7 +187,7 @@ final class ControlServer: @unchecked Sendable {
             }
             if req.cmd == .sessionOverlayPageServe { return handlePageServe(conn, request: req) }
             if req.cmd == .sessionOverlayJobRun {
-                let reply = claimOverlayJobOnMain(req.target)
+                let reply = claimOverlayJobOnMain(req.target, token: req.args?.token)
                 let written = writeResponse(conn, reply)
                 guard reply.ok, let job = reply.result?.id else { return false }
                 guard written else {
@@ -194,6 +207,12 @@ final class ControlServer: @unchecked Sendable {
 
     /// Shared one-request entry point for socket and file-page workers.
     func performRequest(_ request: ControlRequest) -> ControlResponse {
+        if request.cmd == .sessionPaste { return performPasteRequest(request) }
+        if let response = performOriginRequest(request) { return response }
+        if let response = performRemoteTextRequest(request) { return response }
+        if let response = performAttachedRecent(request) { return response }
+        if let response = performCatalogRequest(request) { return response }
+        if let response = performAttachedRequest(request) { return response }
         if [.sessionCompanionNew, .sessionCompanionPage, .sessionCompanionDuplicate].contains(request.cmd) {
             return performCompanionRequest(request)
         }
@@ -277,14 +296,19 @@ final class ControlServer: @unchecked Sendable {
     }
 
     private static func isRemoteZmxRequest(_ request: ControlRequest) -> Bool {
-        request.cmd == .zmxAttach
+        request.cmd == .zmxAttach || request.cmd == .zmxAttachGroup
             || (request.cmd == .zmxTree
                 && request.args?.host?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
     }
 
     /// SSH waits on a per-connection worker, never GTK's main thread and never the listener thread.
     private func dispatchRemoteZmx(_ request: ControlRequest) -> ControlResponse {
-        Self.dispatchRemoteZmx(request, readTree: readRemoteTree(host:), attach: attachRemoteOnMain)
+        Self.dispatchRemoteZmx(request, readTree: readRemoteTree(host:)) { host, session, tree, window in
+            let workspace = try? ControlDispatcher.attachWorkspace(request.args).get()
+            return request.cmd == .zmxAttachGroup
+                ? self.attachRemoteGroup(host: host, session: session, tree: tree, window: window, workspace: workspace)
+                : self.attachRemoteOnMain(host: host, session: session, tree: tree, window: window, workspace: workspace)
+        }
     }
 
     /// Validates and trims like the shared dispatcher, before any ssh call.
@@ -293,12 +317,15 @@ final class ControlServer: @unchecked Sendable {
         attach: (_ host: String, _ session: String, _ tree: ControlRemoteTree, _ window: String?) -> ControlResponse
     ) -> ControlResponse {
         guard let host = request.args?.host?.linuxTrimmedOrNil else {
-            return ControlResponse(ok: false, error: request.cmd == .zmxAttach
-                ? "zmx.attach requires a host" : "invalid host")
+            return ControlResponse(ok: false, error: request.cmd == .zmxTree
+                ? "invalid host" : "\(request.cmd.rawValue) requires a host")
         }
-        guard request.cmd == .zmxAttach else { return readTree(host) }
+        guard request.cmd == .zmxAttach || request.cmd == .zmxAttachGroup else { return readTree(host) }
+        if case .failure(let rejection) = ControlDispatcher.attachWorkspace(request.args) {
+            return ControlResponse(ok: false, error: rejection.message)
+        }
         guard let remoteID = request.target?.linuxTrimmedOrNil else {
-            return ControlResponse(ok: false, error: "zmx.attach requires a remote session")
+            return ControlResponse(ok: false, error: "\(request.cmd.rawValue) requires a remote session")
         }
         guard isPlainRemoteToken(remoteID) else {
             return ControlResponse(ok: false, error: "invalid remote session")
@@ -332,10 +359,11 @@ final class ControlServer: @unchecked Sendable {
         }
     }
 
-    private func attachRemoteOnMain(host: String, session: String,
-                                    tree: ControlRemoteTree, window: String?) -> ControlResponse {
+    func attachRemoteOnMain(
+        host: String, session: String, tree: ControlRemoteTree, window: String?, workspace: ControlAttachWorkspace? = nil
+    ) -> ControlResponse {
         if let remote = tree.sessions.first(where: { $0.id == session && $0.content == "page" }) {
-            return attachRemotePageRow(remote, tree: tree, host: host, window: window)
+            return attachRemotePageRow(remote, tree: tree, host: host, window: window, workspace: workspace)
         }
         let sem = DispatchSemaphore(value: 0)
         let box = ResponseBox()
@@ -359,7 +387,7 @@ final class ControlServer: @unchecked Sendable {
                 } else {
                     controller = gController
                 }
-                box.value = controller?.attachRemoteSession(host: host, session: session, tree: tree)
+                box.value = controller?.attachRemoteSession(host: host, session: session, tree: tree, workspaceTarget: workspace)
                     ?? ControlResponse(ok: false, error: "window not open")
                 sem.signal()
             }
@@ -388,7 +416,7 @@ final class ControlServer: @unchecked Sendable {
         return box.value
     }
 
-    private enum ControllerRoute {
+    enum ControllerRoute {
         case controller(AppController?)
         case failure(String)
 
@@ -402,7 +430,7 @@ final class ControlServer: @unchecked Sendable {
         }
     }
 
-    @MainActor private static func route(for req: ControlRequest) -> ControllerRoute {
+    @MainActor static func route(for req: ControlRequest) -> ControllerRoute {
         if let window = req.args?.window, !window.isEmpty {
             guard let library = gLibrary else {
                 return .failure("window not open")
@@ -423,6 +451,7 @@ final class ControlServer: @unchecked Sendable {
         }
         switch req.cmd {
         case .sessionCompanionNew, .sessionCompanionPage, .sessionCompanionDuplicate, .sessionCompanionPageAttach,
+             .sessionPage, .sessionCompanionConvert, .sessionCompanionMove, .sessionCompanionPromote, .sessionTerminate, .sessionUndo, .sessionRemoteNew,
              .sessionCollapse, .sessionExpand, .sessionTint,
              .sessionOverlayHide, .sessionOverlayShow, .sessionOverlayToggle,
              .sessionRestart, .sessionOverlaySubmit, .keymapRun, .sessionClose, .sessionDuplicate, .sessionSelect, .sessionGo, .sessionRename, .sessionReveal,
@@ -432,13 +461,14 @@ final class ControlServer: @unchecked Sendable {
              .sessionCopy, .sessionPaste, .sessionSelectAll, .sessionSearch,
              .sessionOverlayOpen, .sessionOverlayClose, .sessionOverlayResize, .sessionOverlayResult,
              .sessionOverlayReload, .sessionOverlayNavigate,
-             .sessionOverlayCopy, .sessionOverlayText,
+             .sessionOverlayCopy, .sessionOverlayText, .sessionOverlaySearch, .sessionOverlayChanges, .sessionOverlayFollow,
+             .sessionOverlayWrap, .sessionOverlayExpand, .sessionOverlayFiles, .zmxKillPane, .sessionDetach, .sessionReattach,
              .sessionHudOpen, .sessionHudUpdate, .sessionHudClose,
              .askOpen,
              .sessionBackground, .sessionResize, .sessionText, .notify,
              .fontInc, .fontDec, .fontReset:
             return routeOwningSession(req.target) ?? .controller(gController)
-        case .workspaceTint, .workspaceFlag, .workspaceRename, .workspaceDelete, .workspaceSelect, .workspaceMove, .workspaceFocus,
+        case .workspaceDetach, .workspaceReattach, .workspaceTint, .workspaceFlag, .workspaceRename, .workspaceDelete, .workspaceSelect, .workspaceMove, .workspaceFocus,
              .workspaceCollapse, .workspaceExpand:
             return routeOwningWorkspace(req.target) ?? .controller(gController)
         case .sessionNew:
@@ -451,17 +481,16 @@ final class ControlServer: @unchecked Sendable {
             return routeOwningSession(req.target) ?? .controller(gController)
         case .surfaceZoom, .surfaceCursor:
             return routeOwningSurface(req.target) ?? .controller(gController)
-        case .tree, .eventsRead, .workspaceNew, .workspaceGo, .quick, .quickType, .quickText, .dashboard,
-             .sidebar, .sidebarMode, .sidebarFlaggedLayout, .sidebarExpand, .sidebarCollapse, .workspaceFilter,
+        case .catalogSubscribe, .catalogOp, .windowRemoteOpen, .windowRemoteDismiss, .updateCheck, .tree, .eventsRead, .workspaceNew, .workspaceGo, .quick, .quickType, .quickText, .dashboard,
+             .sidebar, .sidebarMode, .sidebarDensity, .sidebarFlaggedLayout, .sidebarExpand, .sidebarCollapse, .workspaceFilter,
              .windowNew, .windowList, .windowSelect, .windowGo, .windowClose, .windowRename, .windowDelete,
              .windowResize, .windowMove, .windowZoom, .windowFullscreen, .windowMinimize,
              .keymapReload, .keymapList, .hooksReload, .hooksList, .configReload, .themeSet, .themeList,
              .pickOpen, .pickResult, .pickCancel, .askResult, .askCancel, .sidebarWidth,
              .restoreClear, .restoreCapture, .restoreMode, .recentClear, .version,
              .browserLinks, .recentList, .recentOpen, .sessionOverlayPageServe,
-             .browserClear, .zmxScreen, .zmxList, .zmxPrune, .zmxKill, .zmxReset, .zmxTree, .zmxAttach, .zmxAttachGroup, .zmxPresent,
-             .msgSend, .msgRead, .msgAck,
-             .sessionOverlayJobRun, .debugAppearance:
+             .browserClear, .zmxScreen, .zmxList, .zmxPrune, .zmxKill, .zmxReset, .zmxTree, .zmxAttach, .zmxPresent,
+             .sessionOverlayJobRun, .msgSend, .msgRead, .msgAck, .zmxAttachGroup, .debugAppearance:
             return .controller(gController)
         }
     }
@@ -494,6 +523,7 @@ final class ControlServer: @unchecked Sendable {
 
     @MainActor private static func routeOwningWorkspace(_ target: String?) -> ControllerRoute? {
         guard let target = explicitTarget(target) else { return nil }
+        if target == ControlWorkspaceNode.rootTarget { return nil }
         let controllers = gWindows.values
         let candidates = controllers.flatMap { $0.store.workspaces.map(\.id) }
         switch ControlResolve.resolve(target, candidates: candidates, active: nil) {
