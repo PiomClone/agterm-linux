@@ -5,6 +5,8 @@ public enum IntegrationKind: String, Codable, CaseIterable, Sendable {
     case claudeHooks = "claude-hooks"
     case codexHooks = "codex-hooks"
     case piHooks = "pi-hooks"
+    case agyHooks = "agy-hooks"
+    case copilotHooks = "copilot-hooks"
     case opencodePlugin = "opencode-plugin"
     case agentSkill = "agent-skill"
 
@@ -14,6 +16,8 @@ public enum IntegrationKind: String, Codable, CaseIterable, Sendable {
         case .claudeHooks: return "Claude Code Hooks"
         case .codexHooks: return "Codex Hooks"
         case .piHooks: return "Pi Extension"
+        case .agyHooks: return "Antigravity (agy) Hooks"
+        case .copilotHooks: return "Copilot CLI Hooks"
         case .opencodePlugin: return "OpenCode Plugin"
         case .agentSkill: return "Agent Skill"
         }
@@ -179,6 +183,8 @@ enum IntegrationOperation: Sendable {
                   expectedTarget: FileFingerprint)
     case symlink(path: String, target: String, expectedPath: FileFingerprint,
                  expectedTarget: FileFingerprint)
+    case backupAndRemove(path: String, target: String, expectedPath: FileFingerprint,
+                         expectedTarget: FileFingerprint, expectedBackup: FileFingerprint)
 }
 
 struct FileFingerprint: Equatable, Sendable {

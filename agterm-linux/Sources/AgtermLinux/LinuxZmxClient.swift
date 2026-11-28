@@ -27,20 +27,24 @@ final class LinuxZmxClient: @unchecked Sendable {
     }
 
     typealias Runner = @Sendable (Invocation) throws -> String
+    typealias LeaderScan = @Sendable () -> [String: Int32]?
 
     let executablePath: String
     let socketDirectory: String
     private let timeout: TimeInterval
     private let runner: Runner
+    private let leaderScan: LeaderScan
     private let sweeper: LinuxProcessSweeper?
 
     init(executablePath: String, socketDirectory: String, timeout: TimeInterval = 3,
-         sweeper: LinuxProcessSweeper? = nil, runner: @escaping Runner = LinuxZmxClient.run) {
+         sweeper: LinuxProcessSweeper? = nil, runner: @escaping Runner = LinuxZmxClient.run,
+         leaders: LeaderScan? = nil) {
         self.executablePath = executablePath
         self.socketDirectory = socketDirectory
         self.timeout = timeout
-        self.runner = runner
         self.sweeper = sweeper
+        self.runner = runner
+        self.leaderScan = leaders ?? { LinuxZmxDaemonForeground.leaders(directory: socketDirectory) }
     }
 
     var endpoint: ControlZmxEndpoint {
@@ -89,7 +93,7 @@ final class LinuxZmxClient: @unchecked Sendable {
     }
 
     func sessionLeaderPIDs(timeout: TimeInterval? = nil) -> [String: Int32]? {
-        listSessions(timeout: timeout).map(ZmxLeaderMap.leaders(in:))
+        leaderScan()
     }
 
     enum KillOutcome: Equatable {
@@ -147,8 +151,7 @@ final class LinuxZmxClient: @unchecked Sendable {
     func forceEnd(_ job: [ProcessRecord]) { sweeper?.send(SIGKILL, to: job) }
 
     private func foregroundJobs(of names: [String]) -> [String: [ProcessRecord]] {
-        guard let sweeper, let records = listSessions() else { return [:] }
-        let leaders = Dictionary(records.compactMap { record in record.leaderPID.map { (record.name, $0) } }) { first, _ in first }
+        guard let sweeper, let leaders = leaderScan() else { return [:] }
         return leaders.filter { names.contains($0.key) }.compactMapValues { sweeper.foregroundJob(of: $0) }
     }
 

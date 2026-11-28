@@ -1,4 +1,5 @@
 import Foundation
+import agtermCore
 
 public struct IntegrationEnvironment: Sendable {
     public let homeDirectory: URL
@@ -10,11 +11,15 @@ public struct IntegrationEnvironment: Sendable {
     public let probeEnvironment: [String: String]
     public let openCodeConfigDirectory: String?
     public let xdgConfigHome: String?
+    public let codexDirectory: String?
+    public let copilotDirectory: String?
     public let portableLauncherAllowed: Bool
 
     public init(homeDirectory: URL, executableURL: URL, pathDirectories: [URL], resourceRoot: URL?,
                 knownCommandLineTools: [URL] = [], versionOverride: String? = nil,
-                portableLauncherAllowed: Bool = true, openCodeConfigDirectory: String? = nil, xdgConfigHome: String? = nil, probeEnvironment: [String: String]? = nil) {
+                portableLauncherAllowed: Bool = true, openCodeConfigDirectory: String? = nil,
+                xdgConfigHome: String? = nil, codexDirectory: String? = nil,
+                copilotDirectory: String? = nil, probeEnvironment: [String: String]? = nil) {
         self.homeDirectory = homeDirectory
         self.executableURL = executableURL
         self.pathDirectories = pathDirectories
@@ -25,6 +30,8 @@ public struct IntegrationEnvironment: Sendable {
         self.probeEnvironment = probeEnvironment ?? ["HOME": homeDirectory.path, "PATH": "/usr/local/bin:/usr/bin:/bin"]
         self.openCodeConfigDirectory = openCodeConfigDirectory
         self.xdgConfigHome = xdgConfigHome
+        self.codexDirectory = codexDirectory
+        self.copilotDirectory = copilotDirectory
     }
 
     public static func process(
@@ -61,7 +68,28 @@ public struct IntegrationEnvironment: Sendable {
                                       ],
                                       versionOverride: environment["AGTERM_VERSION"],
                                       portableLauncherAllowed: !appImage && !flatpak,
-                                      openCodeConfigDirectory: environment["OPENCODE_CONFIG_DIR"], xdgConfigHome: environment["XDG_CONFIG_HOME"], probeEnvironment: environment)
+                                      openCodeConfigDirectory: environment["OPENCODE_CONFIG_DIR"],
+                                      xdgConfigHome: environment["XDG_CONFIG_HOME"],
+                                      codexDirectory: AgentHooksInstall.Codex.home(
+                                          codexHome: environment["CODEX_HOME"],
+                                          workingDirectory: cwd.path
+                                      ),
+                                      copilotDirectory: AgentHooksInstall.Copilot.home(
+                                          copilotHome: environment["COPILOT_HOME"],
+                                          workingDirectory: cwd.path
+                                      ),
+                                      probeEnvironment: environment)
+    }
+
+    public var resolvedCodexDirectory: URL {
+        codexDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+    }
+
+    public var resolvedCopilotDirectory: URL {
+        copilotDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? URL(fileURLWithPath: AgentHooksInstall.Copilot.configDirectory(home: homeDirectory.path),
+                   isDirectory: true)
     }
 
     public var userBinDirectory: URL {

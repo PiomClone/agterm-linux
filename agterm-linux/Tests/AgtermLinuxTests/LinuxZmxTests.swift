@@ -96,25 +96,31 @@ private final class InvocationLog: @unchecked Sendable {
 
 private final class ListingRunner: @unchecked Sendable {
     private let lock = NSLock()
-    private var timeouts: [TimeInterval] = []
-    private let output: String?
+    private var scans = 0
+    private var commands: [[String]] = []
+    private let leaders: [String: Int32]?
 
     init(daemons: [UUID: Int32]) {
-        output = daemons.map { "name=\(ZmxSupport.daemonName(for: $0))\tclients=1\tpid=\($1)" }
-            .joined(separator: "\n")
+        leaders = Dictionary(uniqueKeysWithValues: daemons.map { (ZmxSupport.daemonName(for: $0), $1) })
     }
 
-    init(failing: Void) { output = nil }
+    init(failing: Void) { leaders = nil }
 
-    var listTimeouts: [TimeInterval] { lock.withLock { timeouts } }
+    var scanCount: Int { lock.withLock { scans } }
+    var invocations: [[String]] { lock.withLock { commands } }
 
     func client() -> LinuxZmxClient {
-        LinuxZmxClient(executablePath: "/zmx", socketDirectory: "/tmp/zmx-test", timeout: 3) { invocation in
-            guard invocation.arguments == ["list"] else { return "" }
-            self.lock.withLock { self.timeouts.append(invocation.timeout) }
-            guard let output = self.output else { throw LinuxZmxClient.CommandError.timedOut }
-            return output
-        }
+        LinuxZmxClient(
+            executablePath: "/zmx", socketDirectory: "/tmp/zmx-test", timeout: 3,
+            runner: { invocation in
+                self.lock.withLock { self.commands.append(invocation.arguments) }
+                return ""
+            },
+            leaders: {
+                self.lock.withLock { self.scans += 1 }
+                return self.leaders
+            }
+        )
     }
 }
 
@@ -177,7 +183,8 @@ struct LinuxZmxForegroundSnapshotTests {
         #expect(split.pid(snapshot) == 1020)
         #expect(missing.pid(snapshot) == nil)
         #expect(local.pid(snapshot) == 4242)
-        #expect(runner.listTimeouts == [3])
+        #expect(runner.scanCount == 1)
+        #expect(runner.invocations.isEmpty)
     }
 
     @Test("a failed listing leaves every wrapped pane unknown without re-listing")
@@ -188,7 +195,8 @@ struct LinuxZmxForegroundSnapshotTests {
         #expect(snapshot == nil)
         #expect(first.pid(snapshot) == nil)
         #expect(second.pid(snapshot) == nil)
-        #expect(runner.listTimeouts.count == 1)
+        #expect(runner.scanCount == 1)
+        #expect(runner.invocations.isEmpty)
     }
 
     @Test("no local wrapped pane takes no listing")
@@ -196,7 +204,8 @@ struct LinuxZmxForegroundSnapshotTests {
         let runner = ListingRunner(daemons: [:])
         let sessions = [session(WrappedSurface(zmx: false)), session(WrappedSurface(), remote: "host")]
         #expect(resolver(runner).passSnapshot(for: sessions, timeout: nil) == nil)
-        #expect(runner.listTimeouts.isEmpty)
+        #expect(runner.scanCount == 0)
+        #expect(runner.invocations.isEmpty)
     }
 
     @Test("a capture pass takes one listing bounded by the capture timeout", arguments: [true, false])
@@ -212,7 +221,8 @@ struct LinuxZmxForegroundSnapshotTests {
             panes: { (panes[$0.id], nil) },
             snapshot: { resolver.freshSnapshot(timeout: LinuxZmxClient.captureInvocationTimeout) },
             read: { pane, snapshot in pane.pid(snapshot).map { ["pid", String($0)] } })
-        #expect(runner.listTimeouts == [LinuxZmxClient.captureInvocationTimeout])
+        #expect(runner.scanCount == 1)
+        #expect(runner.invocations.isEmpty)
         #expect(count == (listingSucceeds ? 3 : 1))
         #expect(sessions[0].foregroundCommand == (listingSucceeds ? ["pid", "1010"] : nil))
         #expect(sessions[1].foregroundCommand == (listingSucceeds ? ["pid", "1020"] : nil))

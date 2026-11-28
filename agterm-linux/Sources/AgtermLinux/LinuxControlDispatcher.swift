@@ -25,7 +25,7 @@ struct LinuxControlDispatcher {
             return dispatchSessionCommand(request)
         case .sessionSplit, .sessionSplitClose, .sessionSwap, .sessionLead, .sessionScratch, .sessionFocus, .sessionResize,
                 .surfaceZoom, .surfaceCursor,
-                .sessionCopy, .sessionPaste, .sessionSelectAll, .sessionOverlayOpen,
+                .sessionCopy, .sessionPaste, .sessionPasteText, .sessionSelectAll, .sessionOverlayOpen,
                 .sessionOverlayClose, .sessionOverlayResize, .sessionOverlayResult,
                 .sessionOverlayReload, .sessionOverlayNavigate,
                 .sessionOverlayCopy, .sessionOverlayText, .sessionBackground, .sessionText:
@@ -457,8 +457,8 @@ struct LinuxControlDispatcher {
             return actions.copySessionSelection(request.target, window: request.args?.window)
         case .sessionPaste:
             let pane = request.args?.pane.flatMap(StatusPane.init(controlName:))
-            if let rawPane = request.args?.pane, pane == nil {
-                return ControlResponse(ok: false, error: "invalid pane: \(rawPane)")
+            if request.args?.pane != nil, pane == nil {
+                return ControlResponse(ok: false, error: "--pane must be left, right, or scratch")
             }
             return actions.pasteSession(request.target, window: request.args?.window, pane: pane)
         case .sessionSelectAll:

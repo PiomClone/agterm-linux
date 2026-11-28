@@ -585,7 +585,8 @@ extension AppController: ControlActions {
             case nil, .left: surface = surfaces[id]
             case .right:
                 guard let split = splitSurfaces[id] else {
-                    return err("session has no split pane")
+                    let hasSplit = store.session(withID: id)?.hasSplit == true
+                    return err(hasSplit ? "session not realized" : "session has no split pane")
                 }
                 surface = split
             case .scratch:
@@ -835,6 +836,17 @@ extension AppController: ControlActions {
         case .success(let surface):
             if let reason = surface.pasteRefusal { return err(reason) }
             surface.userPaste()
+            return ok(surface.sessionID)
+        }
+    }
+
+    func pasteSessionText(_ target: String?, window: String?, pane: StatusPane?, paneID: String?,
+                          text: String) -> ControlResponse {
+        switch pasteSurface(target, pane: pane, paneID: paneID) {
+        case .failure(let response): return response
+        case .success(let surface):
+            if let reason = surface.pasteRefusal { return err(reason) }
+            surface.insertPasted(text)
             return ok(surface.sessionID)
         }
     }

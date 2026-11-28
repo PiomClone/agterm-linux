@@ -186,6 +186,14 @@ final class LinuxTextPage {
 
     func focusSearch() { call("agtermTextFocusSearch", []) }
 
+    var hasActiveEscapeLayer: Bool {
+        guard ready else { return false }
+        let script = "(() => { const m = document.querySelector('.agterm-files-menu');"
+            + " const f = document.querySelector('.agterm-search input');"
+            + " return { active: Boolean((m && !m.hidden) || (f && (document.activeElement === f || f.value !== ''))) }; })()"
+        return evaluate(script)?["active"] as? Bool == true
+    }
+
     func step(forward: Bool, changes: Bool = false) -> [String: Any]? {
         guard ready, let page else { return nil }
         let args: [Any] = changes ? [forward] : [forward, page.overlay.textSearch?.query ?? "", page.overlay.searchRevision]

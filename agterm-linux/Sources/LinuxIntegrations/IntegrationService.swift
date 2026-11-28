@@ -16,7 +16,7 @@ public struct IntegrationService: Sendable {
     public func status() -> IntegrationSnapshot {
         IntegrationSnapshot(items: [
             cliStatus(), claudeHooksStatus(), codexHooksStatus(), piHooksStatus(),
-            opencodePluginStatus(), skillStatus(),
+            agyHooksStatus(), copilotHooksStatus(), opencodePluginStatus(), skillStatus(),
         ])
     }
 
@@ -51,6 +51,7 @@ private extension IntegrationOperation {
         case .writeText(let path, _, _, _, _, _, _): return ("Write", path)
         case .copyFile(_, let path, _, _, _, _): return ("Copy", path)
         case .symlink(let path, _, _, _): return ("Link", path)
+        case .backupAndRemove(let path, _, _, _, _): return ("Backup & Remove", path)
         }
     }
 

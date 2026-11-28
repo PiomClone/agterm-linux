@@ -3,8 +3,34 @@ import agtermCore
 
 @MainActor
 extension LinuxControlDispatcher {
+    struct ControlRejection: Error {
+        let response: ControlResponse
+    }
+
+    static func parseSessionPasteText(_ args: ControlArgs?) -> Result<(text: String, pane: StatusPane?), ControlRejection> {
+        guard let text = args?.text, !text.isEmpty else {
+            return .failure(ControlRejection(response: ControlResponse(ok: false, error: "session.paste.text requires text")))
+        }
+        if text.unicodeScalars.contains(where: { $0.value == 0 }) {
+            return .failure(ControlRejection(response: ControlResponse(ok: false, error: "text must not contain a NUL byte")))
+        }
+        let pane = args?.pane.flatMap(StatusPane.init(controlName:))
+        if args?.pane != nil, pane == nil {
+            return .failure(ControlRejection(response: ControlResponse(ok: false, error: "--pane must be left, right, or scratch")))
+        }
+        return .success((text, pane))
+    }
+
     func dispatchNewParityCommand(_ request: ControlRequest) -> ControlResponse? {
         switch request.cmd {
+        case .sessionPasteText:
+            switch Self.parseSessionPasteText(request.args) {
+            case .success(let parsed):
+                return actions.pasteSessionText(request.target, window: request.args?.window,
+                                                pane: parsed.pane, paneID: request.args?.paneID, text: parsed.text)
+            case .failure(let rejection):
+                return rejection.response
+            }
         case .sessionUndo:
             guard let target = request.target, let id = UUID(uuidString: target) else {
                 return actions.err("session.undo requires --target with the undo id a close answered")

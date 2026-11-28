@@ -26,6 +26,10 @@ enum IntegrationFilesystem {
         case .symlink(let path, let target, let expectedPath, let expectedTarget):
             try check(URL(fileURLWithPath: path), expected: expectedPath)
             try check(URL(fileURLWithPath: target), expected: expectedTarget)
+        case .backupAndRemove(let path, let target, let expectedPath, let expectedTarget, let expectedBackup):
+            try check(URL(fileURLWithPath: path), expected: expectedPath)
+            try check(URL(fileURLWithPath: target), expected: expectedTarget)
+            try check(backupURL(forTarget: target), expected: expectedBackup)
         }
     }
 
@@ -362,6 +366,21 @@ enum IntegrationFilesystem {
             try fm.createSymbolicLink(atPath: url.path, withDestinationPath: target)
             return IntegrationOperationResult(action: "Link", path: path, success: true,
                                               message: "linked to \(target)")
+
+        case .backupAndRemove(let path, let target, let expectedPath, let expectedTarget, let expectedBackup):
+            let displayURL = URL(fileURLWithPath: path)
+            let targetURL = URL(fileURLWithPath: target)
+            try check(displayURL, expected: expectedPath)
+            try check(targetURL, expected: expectedTarget)
+            try check(backupURL(forTarget: target), expected: expectedBackup)
+            let text = try String(contentsOf: targetURL, encoding: .utf8)
+            try AgentHooksInstall.writeFile(
+                text, toPath: AgentHooksInstall.backupPath(for: target),
+                posixMode: AgentHooksInstall.posixMode(ofFile: targetURL.path)
+            )
+            try FileManager.default.removeItem(at: displayURL)
+            return IntegrationOperationResult(action: "Backup & Remove", path: path, success: true,
+                                              message: "moved duplicate recipe aside")
         }
     }
 

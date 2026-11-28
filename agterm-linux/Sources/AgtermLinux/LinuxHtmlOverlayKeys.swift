@@ -11,6 +11,13 @@ extension LinuxHtmlOverlayPage {
         if gdk_keyval_to_lower(keyval) == UInt32(GDK_KEY_f), state & UInt32(GDK_CONTROL_MASK.rawValue) != 0, let textPage {
             textPage.focusSearch(); return true
         }
+        if keyval == UInt32(GDK_KEY_Escape),
+           state & (ModifierKeyMods.controlBit | ModifierKeyMods.superBit | ModifierKeyMods.altBit | (1 << 0)) == 0,
+           textPage?.hasActiveEscapeLayer != true,
+           store?.closeViewerOnEscape(id) == true {
+            controller.reconcile()
+            return true
+        }
         if let chord = shortcutChord(fromKeyval: keyval, keycode: keycode, state: state,
                                      context: shortcutKeyContext(event: event, keycode: keycode)),
            let shortcut = linuxFixedShortcut(for: chord) {

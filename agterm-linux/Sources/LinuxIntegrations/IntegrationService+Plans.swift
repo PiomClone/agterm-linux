@@ -151,6 +151,8 @@ public extension IntegrationService {
         appendCodexPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
         try appendPiPlan(source: source, steps: &steps, warnings: &warnings,
                          conflicts: &conflicts, operations: &operations)
+        appendAgyPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
+        appendCopilotPlan(steps: &steps, warnings: &warnings, conflicts: &conflicts, operations: &operations)
         try appendOpenCodePlan(source: source, steps: &steps, warnings: &warnings,
                                conflicts: &conflicts, operations: &operations)
 
@@ -254,7 +256,7 @@ private extension IntegrationOperation {
     }
 }
 
-private extension IntegrationService {
+extension IntegrationService {
     func emptyPlan(_ kind: IntegrationPlanKind) -> IntegrationPlan {
         IntegrationPlan(kind: kind, steps: [], operations: [])
     }
@@ -369,9 +371,10 @@ private extension IntegrationService {
 
     func appendCodexPlan(steps: inout [IntegrationPlanStep], warnings: inout [String],
                          conflicts: inout [String], operations: inout [IntegrationOperation]) {
-        let base = environment.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+        let base = environment.resolvedCodexDirectory
+        let displayDir = environment.codexDirectory ?? "~/.codex"
         guard FileManager.default.fileExists(atPath: base.path) else {
-            warnings.append("No ~/.codex directory was detected; Codex hooks will be skipped.")
+            warnings.append("No \(displayDir) directory was detected; Codex hooks will be skipped.")
             return
         }
         let path = base.appendingPathComponent("config.toml")

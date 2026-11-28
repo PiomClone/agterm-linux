@@ -31,13 +31,16 @@ extension AppController {
     /// closing the LAST open window quits the app + ends every running shell, so confirm that loss.
     /// A non-last window, an empty app, or an already-confirmed close proceeds immediately.
     func windowShouldClose() -> Bool {
-        if confirmedClose { return true }
+        if confirmedClose || linuxSettingsStore().load().confirmQuit == false { return true }
         let counts = library.openCounts()
         guard counts.windows <= 1, counts.sessions > 0 else { return true }
         let body = QuitPrompt.message(windows: counts.windows, sessions: counts.sessions,
                                       mode: gRestoreLaunchDecision.active)
         let dialog = OpaquePointer("Quit agterm?".withCString { h in body.withCString { b in adw_alert_dialog_new(h, b) } })
         attachControllerContext(to: dialog, windowID: windowID)
+        let check = op(gtk_check_button_new_with_label("Don't ask again"))
+        quitConfirmCheck = check
+        if let check { adw_alert_dialog_set_extra_child(cast(dialog), W(check)) }
         "cancel".withCString { i in "Cancel".withCString { l in adw_alert_dialog_add_response(cast(dialog), i, l) } }
         "quit".withCString { i in "Quit".withCString { l in adw_alert_dialog_add_response(cast(dialog), i, l) } }
         "quit".withCString { adw_alert_dialog_set_response_appearance(cast(dialog), $0, ADW_RESPONSE_DESTRUCTIVE) }
@@ -49,7 +52,10 @@ extension AppController {
 
     /// The quit-confirm responded — re-issue the close on "quit"; stay open otherwise.
     func confirmQuit(_ response: String) {
+        let suppress = quitConfirmCheck.map { gtk_check_button_get_active(cast($0)) != 0 } ?? false
+        quitConfirmCheck = nil
         guard response == "quit" else { return }
+        if suppress { setConfirmQuit(false) }
         confirmedClose = true
         library.isTerminating = true
         gtk_window_close(WIN(window))

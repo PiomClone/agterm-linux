@@ -35,17 +35,36 @@ extension AppController {
         case success(GhosttySurface)
         case failure(ControlResponse)
     }
-    func pasteSurface(_ target: String?, pane: StatusPane?) -> PasteSurface {
+    func pasteSurface(_ target: String?, pane requested: StatusPane?, paneID: String? = nil) -> PasteSurface {
         switch resolveSessionResponse(target) {
         case .failure(let response): return .failure(response)
         case .success(let id):
-            let surface: GhosttySurface? = switch pane {
-            case nil: focusedSurface(for: id)
-            case .left: surfaces[id]
-            case .right: splitSurfaces[id]
-            case .scratch: scratchSurfaces[id]
+            guard let session = store.session(withID: id) else { return .failure(err("session not realized")) }
+            let pane: StatusPane?
+            switch session.paneAddress(token: paneID, pane: requested) {
+            case .unknownToken(let token): return .failure(err("unknown pane id: \(token)"))
+            case .pane(let resolved): pane = resolved
             }
-            guard let surface, surface.isRealized else { return .failure(err("session not realized")) }
+            let matchedToken = paneID.map { session.paneRole(forToken: $0) != nil } ?? false
+            let surface: GhosttySurface?
+            switch pane {
+            case nil:
+                surface = matchedToken ? surfaces[id] : focusedSurface(for: id)
+            case .left:
+                surface = surfaces[id]
+            case .right:
+                guard session.splitSurface != nil else {
+                    return .failure(err(session.hasSplit ? "session not realized" : "session has no split pane"))
+                }
+                surface = splitSurfaces[id]
+            case .scratch:
+                guard session.scratchSurface != nil else { return .failure(err("session has no scratch terminal")) }
+                surface = scratchSurfaces[id]
+            }
+            guard let surface else { return .failure(err("session not realized")) }
+            if let refusal = coveredPaneRefusal(surface) { return .failure(refusal) }
+            surface.expediteSpawn()
+            guard surface.isRealized else { return .failure(err("session not realized")) }
             return .success(surface)
         }
     }

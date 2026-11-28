@@ -308,7 +308,7 @@ extension IntegrationService {
     }
 }
 
-private struct HookComponentStatus {
+struct HookComponentStatus {
     let state: IntegrationState
     let detail: String
 }
@@ -319,8 +319,8 @@ private struct SkillTargetStatus {
     let state: IntegrationState
 }
 
-private extension IntegrationService {
-    func skillTargetStatus(_ target: SkillInstall.Target, source: URL) -> SkillTargetStatus {
+extension IntegrationService {
+    fileprivate func skillTargetStatus(_ target: SkillInstall.Target, source: URL) -> SkillTargetStatus {
         let fm = FileManager.default
         let displayDestination = URL(fileURLWithPath: target.skillDirectory, isDirectory: true)
         if IntegrationFilesystem.isDanglingSymbolicLink(displayDestination) {
@@ -490,11 +490,12 @@ private extension IntegrationService {
     }
 
     func codexConfigurationStatus() -> IntegrationItemStatus {
-        let base = environment.homeDirectory.appendingPathComponent(".codex", isDirectory: true)
+        let base = environment.resolvedCodexDirectory
         let path = base.appendingPathComponent("config.toml")
+        let displayDir = environment.codexDirectory ?? "~/.codex"
         guard FileManager.default.fileExists(atPath: base.path) else {
             return IntegrationItemStatus(kind: .codexHooks, state: .unavailable, path: path.path,
-                                         detail: "No ~/.codex directory was detected.")
+                                         detail: "No \(displayDir) directory was detected.")
         }
         do {
             let existing = try IntegrationFilesystem.read(path) ?? ""

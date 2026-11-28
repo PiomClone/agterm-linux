@@ -33,6 +33,20 @@ enum LinuxZmxDaemonForeground {
     static func foreground(directory: String, name: String) -> Int32? { snapshot(directory: directory).foreground(name: name) }
     static func leader(directory: String, name: String) -> Int32? { snapshot(directory: directory).leader(name: name) }
 
+    /// Read pane leaders from /proc + UNIX_DIAG without spawning `zmx list`.
+    /// An absent directory returns `[:]`; a non-directory or unreadable directory returns nil.
+    static func leaders(directory: String) -> [String: Int32]? {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory, isDirectory: &isDir) else { return [:] }
+        guard isDir.boolValue else { return nil }
+        let snap = snapshot(directory: directory)
+        var result: [String: Int32] = [:]
+        for name in snap.daemons.keys where ZmxSupport.isDaemonName(name) {
+            if let pid = snap.leader(name: name) { result[name] = pid }
+        }
+        return result
+    }
+
     /// A capture shares one socket/fd walk; each pane then reads only its own daemon's child and terminal record.
     static func snapshot(directory: String) -> Snapshot {
         guard let processes = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else { return Snapshot(daemons: [:]) }

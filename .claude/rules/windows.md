@@ -85,8 +85,8 @@ session drag are out of scope.
 - Quit uses `applicationShouldTerminate` and a warning alert with host-free `openCounts` and
   `QuitPrompt.message`, which takes the launch decision's active restore mode:
   Live drops the shell clause and promises no reattachment.
-  Skip it for system shutdown/restart/logout, no open windows, XCUITest, or an unwired library during
-  the first roughly four seconds. The system-quit policy is host-free in
+  Skip it for system shutdown/restart/logout, no open windows, XCUITest, `confirmQuit` off, or an unwired
+  library during the first roughly four seconds. The system-quit policy is host-free in
   `QuitReason.isSystemQuit(reasonTypeCode:)` and covered by `QuitReasonTests`.
   The macOS host reads the Apple Event attribute with `kAEQuitReason` and passes only its plain `UInt32`
   type code into core. `AEKeyword("why?")` resolves to `UInt32.init?(String)` and is always nil.
